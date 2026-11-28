@@ -1,0 +1,44 @@
+name: Auto Render Roblox Short
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg xvfb curl xz-utils \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 \
+            libxkbcommon0 libsm6 libice6 libgl1-mesa-dri
+
+      - name: Install headless Blender 4.2
+        run: |
+          curl -fsSL https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz -o blender.tar.xz
+          sudo mkdir -p /opt/blender
+          sudo tar -xf blender.tar.xz -C /opt/blender --strip-components=1
+          sudo ln -sf /opt/blender/blender /usr/local/bin/blender
+          blender --background --version
+
+      - name: Render (EEVEE, falls back to Workbench if EEVEE cannot start)
+        run: |
+          mkdir -p output
+          xvfb-run -a blender --background --python scripts/render_roblox_scene.py \
+            || { echo "EEVEE render failed - retrying with Workbench"; \
+                 RENDER_ENGINE=WORKBENCH xvfb-run -a blender --background --python scripts/render_roblox_scene.py; }
+          ls -lh output/
+
+      - name: Upload video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: roblox-short
+          path: output/roblox_short.mp4
+          if-no-files-found: error

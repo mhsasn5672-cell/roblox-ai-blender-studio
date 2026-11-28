@@ -1,0 +1,16 @@
+{
+  "name": "Roblox AI Blender Studio",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:/home/vscode/.local/bin"
+  },
+  "hostRequirements": {
+    "cpus": 4
+  },
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y ffmpeg xvfb curl xz-utils git libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6 libice6 libgl1-mesa-dri && curl -fsSL https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz -o /tmp/blender.tar.xz && sudo mkdir -p /opt/blender && sudo tar -xf /tmp/blender.tar.xz -C /opt/blender --strip-components=1 && sudo ln -sf /opt/blender/blender /usr/local/bin/blender && rm -f /tmp/blender.tar.xz && curl -LsSf https://astral.sh/uv/install.sh | sh && (test -d $HOME/blender-mcp || git clone https://github.com/sandraschi/blender-mcp.git $HOME/blender-mcp) && blender --background --version && ffmpeg -version | head -1",
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python"]
+    }
+  }
+}
