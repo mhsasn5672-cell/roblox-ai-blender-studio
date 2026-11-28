@@ -5,10 +5,13 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write   # needed to publish the GitHub Release
+
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,12 +24,7 @@ jobs:
             libxkbcommon0 libsm6 libice6 libgl1-mesa-dri
 
       - name: Install headless Blender 4.2
-        run: |
-          curl -fsSL https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz -o blender.tar.xz
-          sudo mkdir -p /opt/blender
-          sudo tar -xf blender.tar.xz -C /opt/blender --strip-components=1
-          sudo ln -sf /opt/blender/blender /usr/local/bin/blender
-          blender --background --version
+        run: bash scripts/install_blender.sh
 
       - name: Render (EEVEE, falls back to Workbench if EEVEE cannot start)
         run: |
@@ -42,3 +40,15 @@ jobs:
           name: roblox-short
           path: output/roblox_short.mp4
           if-no-files-found: error
+
+      - name: Publish MP4 to GitHub Release (latest-render)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest-render --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || true
+          gh release create latest-render output/roblox_short.mp4 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Latest render" \
+            --notes "Automated render from commit ${GITHUB_SHA}" \
+            --target "$GITHUB_SHA" --latest
+          echo "Direct MP4 URL: https://github.com/${GITHUB_REPOSITORY}/releases/download/latest-render/roblox_short.mp4" | tee -a "$GITHUB_STEP_SUMMARY"
