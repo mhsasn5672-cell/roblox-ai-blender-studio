@@ -16,15 +16,39 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Runtime libraries are needed on every run (they are not part of the cache).
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg xvfb curl xz-utils \
             libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 \
-            libxkbcommon0 libsm6 libice6 libgl1-mesa-dri
+            libxkbcommon0 libsm6 libice6 libfontconfig1 libx11-6 libxext6 \
+            libgl1-mesa-dri
 
-      - name: Install headless Blender 4.2
+      # /opt is root-owned; make the cache dir writable so actions/cache can restore into it.
+      - name: Prepare Blender cache directory
+        run: |
+          sudo mkdir -p /opt/blender
+          sudo chown -R "$USER":"$(id -gn)" /opt/blender
+
+      - name: Cache Blender
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /opt/blender
+          key: blender-4.2-linux-x64-v1
+
+      - name: Download and install Blender 4.2 (cache miss only)
+        if: steps.cache-blender.outputs.cache-hit != 'true'
         run: bash scripts/install_blender.sh
+
+      # Runs every time: restores the symlink after a cache hit and verifies Blender works.
+      - name: Link and verify Blender
+        run: |
+          if [ -x /opt/blender/blender ]; then
+            sudo ln -sf /opt/blender/blender /usr/local/bin/blender
+          fi
+          blender --background --version | head -1
 
       - name: Render (EEVEE, falls back to Workbench if EEVEE cannot start)
         run: |
