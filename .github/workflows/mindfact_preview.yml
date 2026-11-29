@@ -1,0 +1,79 @@
+name: Mindfact preview (EEVEE speed + look test)
+
+on:
+  push:
+    branches: [mindfact]
+    paths: ['scripts/mindfact/**', '.github/workflows/mindfact_preview.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg xvfb curl xz-utils mesa-utils python3-pil \
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 \
+            libxkbcommon0 libsm6 libice6 libfontconfig1 libx11-6 libxext6 libgl1-mesa-dri
+
+      - name: Prepare Blender cache directory
+        run: |
+          sudo mkdir -p /opt/blender
+          sudo chown -R "$USER":"$(id -gn)" /opt/blender
+
+      - name: Cache Blender
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /opt/blender
+          key: blender-4.2-linux-x64-v1
+
+      - name: Download and install Blender 4.2 (cache miss only)
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: bash scripts/install_blender.sh
+
+      - name: Link and verify Blender
+        run: |
+          if [ -x /opt/blender/blender ]; then sudo ln -sf /opt/blender/blender /usr/local/bin/blender; fi
+          blender --background --version | head -1
+
+      - name: Machine info
+        run: |
+          mkdir -p output/preview
+          { nproc; free -g | head -2; xvfb-run -a glxinfo -B | head -12; } 2>&1 | tee output/preview/machine.txt
+
+      - name: Generate assets (faces, textures)
+        run: python3 scripts/mindfact/make_assets.py assets_gen scripts/mindfact/preview_specs.json
+
+      - name: Render preview with EEVEE (software GL)
+        run: |
+          LIBGL_ALWAYS_SOFTWARE=1 GEN=$PWD/assets_gen OUT=$PWD/output/preview ENGINE=EEVEE SAMPLES=24 \
+            xvfb-run -a blender --background --python scripts/mindfact/preview.py > output/preview/eevee_stdout.txt 2>&1 \
+            || echo "EEVEE FAILED (see eevee_stdout.txt)" > output/preview/eevee_failed.txt
+
+      - name: Render preview with Cycles (CPU, 24 samples)
+        run: |
+          GEN=$PWD/assets_gen OUT=$PWD/output/preview ENGINE=CYCLES SAMPLES=24 \
+            blender --background --python scripts/mindfact/preview.py > output/preview/cycles_stdout.txt 2>&1 \
+            || echo "CYCLES FAILED" > output/preview/cycles_failed.txt
+
+      - name: Publish previews and logs to render-logs branch
+        if: always()
+        run: |
+          mkdir -p /tmp/pub/preview
+          cp output/preview/*.jpg output/preview/*.txt /tmp/pub/preview/ 2>/dev/null || true
+          tail -c 20000 output/preview/eevee_stdout.txt > /tmp/pub/preview/eevee_tail.txt 2>/dev/null || true
+          git config user.name "mindfact-bot"
+          git config user.email "mindfact-bot@users.noreply.github.com"
+          git checkout --orphan render-logs-tmp
+          git rm -rf . > /dev/null 2>&1 || true
+          mkdir -p preview && cp /tmp/pub/preview/* preview/
+          git add preview
+          git commit -m "preview from ${GITHUB_SHA}"
+          git push -f origin HEAD:render-logs
