@@ -1,0 +1,91 @@
+Blender 4.2.23 LTS (hash d0cbe84903e8 built 2026-07-21 01:31:03)
+Fra:1 Mem:72.13M (Peak 73.20M) | Time:00:37.94 | Rendering 1 / 24 samples
+Fra:1 Mem:72.13M (Peak 73.20M) | Time:00:58.61 | Rendering 24 / 24 samples
+Fra:1 Mem:39.01M (Peak 80.04M) | Time:00:58.62 | Compositing
+Fra:1 Mem:39.01M (Peak 80.04M) | Time:00:58.62 | Compositing | Initializing execution
+Fra:1 Mem:39.03M (Peak 80.04M) | Time:00:58.62 | Compositing | Operation 2-36
+Fra:1 Mem:39.03M (Peak 80.04M) | Time:00:58.62 | Compositing | Operation 3-36
+Fra:1 Mem:39.03M (Peak 80.04M) | Time:00:58.62 | Compositing | Operation 4-36
+Fra:1 Mem:47.00M (Peak 80.04M) | Time:00:58.62 | Compositing | Operation 5-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 6-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 7-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 8-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 9-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 10-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 11-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 12-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 13-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 14-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 15-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 16-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 17-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.63 | Compositing | Operation 18-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.66 | Compositing | Operation 19-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.71 | Compositing | Operation 20-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.71 | Compositing | Operation 21-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.71 | Compositing | Operation 22-36
+Fra:1 Mem:62.82M (Peak 80.04M) | Time:00:58.71 | Compositing | Operation 23-36
+Fra:1 Mem:62.82M (Peak 80.04M) | Time:00:58.71 | Compositing | Operation 24-36
+Fra:1 Mem:62.82M (Peak 80.04M) | Time:00:58.71 | Compositing | Operation 25-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.72 | Compositing | Operation 26-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.72 | Compositing | Operation 27-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.72 | Compositing | Operation 28-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:58.72 | Compositing | Operation 29-36
+Fra:1 Mem:48.98M (Peak 80.04M) | Time:00:58.72 | Compositing | Operation 30-36
+Fra:1 Mem:48.98M (Peak 80.04M) | Time:00:58.72 | Compositing | Operation 31-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:58.72 | Compositing | Operation 32-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:58.75 | Compositing | Operation 33-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:58.75 | Compositing | Operation 34-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:58.75 | Compositing | Operation 35-36
+Fra:1 Mem:47.00M (Peak 80.04M) | Time:00:58.75 | Compositing | Operation 36-36
+Fra:1 Mem:47.00M (Peak 80.04M) | Time:00:58.75 | Compositing | Operation 37-36
+Saved: '/home/runner/work/roblox-ai-blender-studio/roblox-ai-blender-studio/output/preview/shot0_EEVEE.jpg'
+Time: 00:58.92 (Saving: 00:00.17)
+
+Fra:1 Mem:72.13M (Peak 72.99M) | Time:00:03.08 | Rendering 1 / 24 samples
+Fra:1 Mem:72.13M (Peak 72.99M) | Time:00:26.74 | Rendering 24 / 24 samples
+Fra:1 Mem:39.01M (Peak 80.04M) | Time:00:26.75 | Compositing
+Fra:1 Mem:39.01M (Peak 80.04M) | Time:00:26.75 | Compositing | Initializing execution
+Fra:1 Mem:39.03M (Peak 80.04M) | Time:00:26.75 | Compositing | Operation 2-36
+Fra:1 Mem:39.03M (Peak 80.04M) | Time:00:26.75 | Compositing | Operation 3-36
+Fra:1 Mem:39.03M (Peak 80.04M) | Time:00:26.75 | Compositing | Operation 4-36
+Fra:1 Mem:47.00M (Peak 80.04M) | Time:00:26.75 | Compositing | Operation 5-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 6-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 7-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 8-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 9-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 10-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 11-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 12-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 13-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 14-36
+Fra:1 Mem:50.95M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 15-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 16-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.76 | Compositing | Operation 17-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.77 | Compositing | Operation 18-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.79 | Compositing | Operation 19-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.84 | Compositing | Operation 20-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.84 | Compositing | Operation 21-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.84 | Compositing | Operation 22-36
+Fra:1 Mem:62.82M (Peak 80.04M) | Time:00:26.84 | Compositing | Operation 23-36
+Fra:1 Mem:62.82M (Peak 80.04M) | Time:00:26.84 | Compositing | Operation 24-36
+Fra:1 Mem:62.82M (Peak 80.04M) | Time:00:26.84 | Compositing | Operation 25-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.84 | Compositing | Operation 26-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.85 | Compositing | Operation 27-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.85 | Compositing | Operation 28-36
+Fra:1 Mem:56.89M (Peak 80.04M) | Time:00:26.85 | Compositing | Operation 29-36
+Fra:1 Mem:48.98M (Peak 80.04M) | Time:00:26.85 | Compositing | Operation 30-36
+Fra:1 Mem:48.98M (Peak 80.04M) | Time:00:26.85 | Compositing | Operation 31-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:26.85 | Compositing | Operation 32-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:26.88 | Compositing | Operation 33-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:26.88 | Compositing | Operation 34-36
+Fra:1 Mem:54.91M (Peak 80.04M) | Time:00:26.88 | Compositing | Operation 35-36
+Fra:1 Mem:47.00M (Peak 80.04M) | Time:00:26.88 | Compositing | Operation 36-36
+Fra:1 Mem:47.00M (Peak 80.04M) | Time:00:26.88 | Compositing | Operation 37-36
+Saved: '/home/runner/work/roblox-ai-blender-studio/roblox-ai-blender-studio/output/preview/shot1_EEVEE.jpg'
+Time: 00:26.94 (Saving: 00:00.06)
+
+shot 0 58.93690896034241
+shot 1 26.95459794998169
+
+Blender quit

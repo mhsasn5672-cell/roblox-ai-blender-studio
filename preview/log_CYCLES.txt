@@ -1,0 +1,3 @@
+blender 4.2.23 LTS engine CYCLES 540x960 samples 24
+shot 0: 43.7s
+shot 1: 47.1s
