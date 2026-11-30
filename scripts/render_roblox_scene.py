@@ -1,1115 +1,1605 @@
-"""Xenost-style Roblox comedy short: 150 frames @ 30 fps, 1080x1920 (9:16).
-
-Run:  xvfb-run -a blender --background --python scripts/render_roblox_scene.py
-Env:  RENDER_ENGINE=WORKBENCH   fallback if EEVEE cannot start
-      PREVIEW=1                 quick low-res / low-sample test render
-
-Pipeline (every stage is wrapped so a video is ALWAYS produced; failures are
-logged with "[studio] FAILED: ..." and replaced by procedural fallbacks):
-  1. Bright blue gradient sky + one balanced sun (AgX, exposure 0)
-  2. Brookhaven GLB             -> background map; stage found with ray casts
-  3. R6 rigs (Starter Rigs)     -> giant + normal character (blocky fallback)
-  4. Face PNG decals, hair, shirt/pants colours
-  5. Armature + root animation, cut-based vertical camera with impact shake
-  6. EEVEE render -> output/roblox_short.mp4 (H.264)
+#!/usr/bin/env python3
 """
-import math
+Headless Blender 4.2 R6 Roblox Comedy Short Renderer
+Repo: mhsasn5672-cell/roblox-ai-blender-studio
+Renders: output/raw_video.mp4 (1080x1920, 24fps, fast EEVEE)
+"""
+
 import os
+import sys
+import math
+import glob
+import json
+import struct
 import random
-import re
-import traceback
-import types
+import subprocess
 
-import bmesh
 import bpy
-import numpy as np
-from mathutils import Matrix, Quaternion, Vector
+import bmesh
+from mathutils import Vector, Euler
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ASSETS = os.path.join(ROOT, "assets")
-OUT_PATH = os.path.join(ROOT, "output", "roblox_short.mp4")
-FPS, FRAMES = 30, 150
-IMPACT = 100          # frame where the giant's slam lands
-GIANT = 2.2           # giant height multiplier
-UP = Vector((0, 0, 1))
-PREVIEW = os.environ.get("PREVIEW", "").lower() in ("1", "true", "yes")
+# ---------------------------------------------------------------------------
+# PATHS & CONSTANTS
+# ---------------------------------------------------------------------------
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
+ASSETS_DIR = os.path.join(REPO_ROOT, "assets")
+RIG_DIR = os.path.join(ASSETS_DIR, "Roblox Starter Rigs v1.2")
+ALT_FACES_DIR = os.path.join(ASSETS_DIR, "Altiwyres New Faces")
+HD_FACES_DIR = os.path.join(ASSETS_DIR, "Roblox HD Faces")
+OUTPUT_DIR = os.path.join(REPO_ROOT, "output")
+RAW_VIDEO_PATH = os.path.join(OUTPUT_DIR, "raw_video.mp4")
+BEATS_META_PATH = os.path.join(OUTPUT_DIR, "beats.json")
+
+FPS = 24
+RES_X = 1080
+RES_Y = 1920
+
+# Story beat fractions aligned proportionally to the spoken script words
+# (172 words across 11 sentences / visual beats)
+BEAT_FRACTIONS = {
+    "beat1_catch_start": 0.000,       # Caught falling bookshelf + Madison enters screaming
+    "beat1_madison_scream": 0.055,    # Snap zoom onto Madison screaming
+    "beat2_bob_asleep": 0.117,        # Cut to Bob sleeping under tipping shelf
+    "beat3_yank_books": 0.228,        # Madison yanks shelf, books slide 1 inch above nose
+    "beat4_narrator_smile": 0.333,    # Narrator smug smile: "every shelf is free"
+    "beat5_madison_library": 0.438,   # Madison screams: "Be quiet! This is a library!"
+    "beat6_shelfish_pun": 0.525,      # Narrator nods: "You're just shelfish."
+    "beat7_red_mine": 0.586,          # Madison turns tomato-red, hugs shelf, yells "Mine!"
+    "beat8_librarian": 0.698,         # Librarian slowly lowers glasses: "You owe it 214 books"
+    "beat9_pale_chase": 0.821,        # Madison turns pale, bolts out door, librarian chases
+    "beat10_bob_wake": 0.920,         # Bob wakes up: "What did I miss?"
+    "beat11_shrug_end": 0.952,        # Narrator sets shelf upright & shrugs
+}
 
 
-def log(*a):
-    print("[studio]", *a, flush=True)
+# ---------------------------------------------------------------------------
+# AUDIO DURATION DETECTION
+# ---------------------------------------------------------------------------
+def find_voiceover_path():
+    candidates = [
+        os.path.join(REPO_ROOT, "voiceover.mp3"),
+        os.path.join(ASSETS_DIR, "voiceover.mp3"),
+        os.path.join(REPO_ROOT, "audio", "voiceover.mp3"),
+        os.path.join(REPO_ROOT, "input", "voiceover.mp3"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    found = glob.glob(os.path.join(REPO_ROOT, "**", "voiceover.mp3"), recursive=True)
+    return found[0] if found else None
 
 
-def safe(label, fn, *a, default=None, **k):
-    try:
-        return fn(*a, **k)
-    except Exception:
-        log("FAILED:", label)
-        traceback.print_exc()
+def get_mp3_duration_seconds(mp3_path, default=38.0):
+    if not mp3_path or not os.path.isfile(mp3_path):
+        print(f"[WARN] voiceover.mp3 not found; defaulting duration to {default}s")
         return default
 
+    # 1. Try ffprobe
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                mp3_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        val = float(res.stdout.strip())
+        if val > 0.5:
+            return val
+    except Exception:
+        pass
 
-# ------------------------------------------------------------ small maths
-def deg(x):
-    return math.radians(x)
+    # 2. Try mutagen if installed
+    try:
+        from mutagen.mp3 import MP3
+        audio = MP3(mp3_path)
+        if audio.info.length > 0.5:
+            return float(audio.info.length)
+    except Exception:
+        pass
 
+    # 3. Try ffmpeg null decode probe
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-i", mp3_path, "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+        )
+        for line in res.stderr.splitlines():
+            if "time=" in line:
+                parts = line.split("time=")[-1].split()[0].split(":")
+                if len(parts) == 3:
+                    return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+    except Exception:
+        pass
 
-def lerp(a, b, t):
-    return a + (b - a) * t
-
-
-def sstep(t):
-    t = max(0.0, min(1.0, t))
-    return t * t * (3 - 2 * t)
-
-
-def ease_out(t):
-    t = max(0.0, min(1.0, t))
-    return 1 - (1 - t) ** 3
-
-
-def curve(f, pts):
-    """Smooth piecewise interpolation through (frame, value) points."""
-    if f <= pts[0][0]:
-        return pts[0][1]
-    for (a, va), (b, vb) in zip(pts, pts[1:]):
-        if f <= b:
-            return lerp(va, vb, sstep((f - a) / float(b - a)))
-    return pts[-1][1]
-
-
-def spring(dt, amp, decay, freq):
-    return amp * math.exp(-decay * dt) * math.cos(2 * math.pi * freq * dt) if dt >= 0 else 0.0
-
-
-# ------------------------------------------------------------ colours
-def srgb_to_linear(c):
-    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-
-def hex_color(h):
-    h = h.lstrip("#")
-    r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
-    return (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), 1.0)
-
-
-_materials = {}
-
-
-def material(hex_str, roughness=0.55, emission=0.0):
-    key = (hex_str, roughness, emission)
-    if key not in _materials:
-        mat = bpy.data.materials.new("mat_" + hex_str.lstrip("#"))
-        mat.use_nodes = True
-        bsdf = mat.node_tree.nodes["Principled BSDF"]
-        bsdf.inputs["Base Color"].default_value = hex_color(hex_str)
-        bsdf.inputs["Roughness"].default_value = roughness
-        if emission:
-            bsdf.inputs["Emission Color"].default_value = hex_color(hex_str)
-            bsdf.inputs["Emission Strength"].default_value = emission
-        mat.diffuse_color = hex_color(hex_str)  # Workbench fallback
-        _materials[key] = mat
-    return _materials[key]
+    return default
 
 
-def box(name, size, location, color, roughness=0.55):
-    x, y, z = (s / 2 for s in size)
-    verts = [(-x, -y, -z), (x, -y, -z), (x, y, -z), (-x, y, -z),
-             (-x, -y, z), (x, -y, z), (x, y, z), (-x, y, z)]
-    faces = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
-             (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
-    mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata(verts, [], faces)
-    mesh.update()
-    obj = bpy.data.objects.new(name, mesh)
-    obj.location = location
-    obj.data.materials.append(material(color, roughness))
-    bpy.context.scene.collection.objects.link(obj)
-    return obj
-
-
-# ------------------------------------------------------------ asset search
-def find_files(exts, include=None, exclude=None):
-    """Recursive search in assets/ plus the repo root (non-recursive)."""
-    res = set()
-
-    def ok(full):
-        rel = os.path.relpath(full, ROOT).lower().replace("\\", "/")
-        if "__macosx" in rel or not rel.endswith(exts):
-            return False
-        if include and not re.search(include, rel):
-            return False
-        if exclude and re.search(exclude, rel):
-            return False
-        return True
-
-    for d, _, fs in os.walk(ASSETS):
-        for f in fs:
-            full = os.path.join(d, f)
-            if ok(full):
-                res.add(full)
-    if os.path.isdir(ROOT):
-        for f in os.listdir(ROOT):
-            full = os.path.join(ROOT, f)
-            if os.path.isfile(full) and ok(full):
-                res.add(full)
-    return sorted(res)
-
-
-def fix_image_paths(blend_path):
-    base = os.path.dirname(blend_path)
-    for img in bpy.data.images:
-        fp = img.filepath
-        if fp.startswith("//"):
-            cand = os.path.normpath(os.path.join(base, fp[2:]))
-            if os.path.exists(cand):
-                img.filepath = cand
-
-
-def drop(objs):
-    for o in list(objs):
-        try:
-            bpy.data.objects.remove(o, do_unlink=True)
-        except Exception:
-            pass
-
-
-def import_objects(path):
-    """Import .blend/.fbx/.glb/.obj and return the new objects (linked to the scene)."""
-    scene = bpy.context.scene
-    ext = path.lower().rsplit(".", 1)[-1]
-    before = set(bpy.data.objects)
-    if ext == "blend":
-        with bpy.data.libraries.load(path, link=False) as (src, dst):
-            dst.objects = list(src.objects)
-        objs = [o for o in dst.objects if o]
-        fix_image_paths(path)
-        for o in objs:
-            scene.collection.objects.link(o)
-    elif ext == "fbx":
-        bpy.ops.import_scene.fbx(filepath=path)
-    elif ext in ("glb", "gltf"):
-        bpy.ops.import_scene.gltf(filepath=path)
-    elif ext == "obj":
-        bpy.ops.wm.obj_import(filepath=path)
-    new = [o for o in bpy.data.objects if o not in before] if ext != "blend" else objs
-    bpy.context.view_layer.update()
-    return new
-
-
-def wbbox(objs):
-    pts = []
-    for o in objs:
-        if o.type == "MESH":
-            mw = o.matrix_world
-            pts += [mw @ Vector(v) for v in o.bound_box]
-    if not pts:
-        return None
-    mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
-    mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
-    return mn, mx
-
-
-# ------------------------------------------------------------ scene / light
+# ---------------------------------------------------------------------------
+# BLENDER SCENE RESET & RENDER SETUP (BLENDER 4.2 READY)
+# ---------------------------------------------------------------------------
 def reset_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
-    scene.render.resolution_x = 1080
-    scene.render.resolution_y = 1920
-    scene.render.resolution_percentage = 40 if PREVIEW else 100
-    scene.render.fps = FPS
-    scene.frame_start, scene.frame_end = 1, FRAMES
+    scene.unit_settings.system = "NONE"
     return scene
 
 
-def setup_sky(scene):
-    """Bright Roblox daytime sky: horizon #BFE0FF -> zenith #6EB5FF."""
-    world = bpy.data.worlds.new("RobloxSky")
-    world.use_nodes = True
-    nt = world.node_tree
-    nt.nodes.clear()
-    tc = nt.nodes.new("ShaderNodeTexCoord")
-    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
-    mr = nt.nodes.new("ShaderNodeMapRange")
-    ramp = nt.nodes.new("ShaderNodeValToRGB")
-    bg = nt.nodes.new("ShaderNodeBackground")
-    out = nt.nodes.new("ShaderNodeOutputWorld")
-    mr.inputs["From Min"].default_value = -0.05
-    mr.inputs["From Max"].default_value = 0.7
-    ramp.color_ramp.elements[0].color = hex_color("#BFE0FF")
-    ramp.color_ramp.elements[1].color = hex_color("#6EB5FF")
-    bg.inputs["Strength"].default_value = 1.0
-    nt.links.new(tc.outputs["Generated"], sep.inputs["Vector"])
-    nt.links.new(sep.outputs["Z"], mr.inputs["Value"])
-    nt.links.new(mr.outputs["Result"], ramp.inputs["Fac"])
-    nt.links.new(ramp.outputs["Color"], bg.inputs["Color"])
-    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
-    scene.world = world
+def configure_render(scene, total_frames):
+    scene.frame_start = 1
+    scene.frame_end = total_frames
+    scene.render.fps = FPS
+    scene.render.fps_base = 1.0
 
-
-def setup_sun(scene, f):
-    """One balanced sun (strength 3.0) shining over the camera's shoulder."""
-    data = bpy.data.lights.new("Sun", type="SUN")
-    data.energy = 3.0
-    data.angle = deg(3)
-    data.use_shadow = True
-    sun = bpy.data.objects.new("Sun", data)
-    yaw = math.atan2(-f.y, -f.x) - math.pi / 2 + deg(30)
-    sun.rotation_euler = (deg(55), 0, yaw)
-    scene.collection.objects.link(sun)
-
-
-# ------------------------------------------------------------ environment
-def import_map():
-    files = find_files((".glb", ".gltf"), include=r"brookhaven") or find_files((".glb", ".gltf"))
-    if not files:
-        log("no .glb map found")
-        return []
-    log("importing map:", os.path.relpath(files[0], ROOT))
-    before = set(bpy.data.objects)
-    bpy.ops.import_scene.gltf(filepath=files[0])
-    new = [o for o in bpy.data.objects if o not in before]
-    drop([o for o in new if o.type in ("CAMERA", "LIGHT")])
-    new = [o for o in new if o.type not in ("CAMERA", "LIGHT")]
-    bpy.context.view_layer.update()
-    log("map objects:", len(new))
-    return new
-
-
-def map_extent(meshes):
-    xs, ys = [], []
-    for o in meshes:
-        bb = wbbox([o])
-        if bb:
-            c = (bb[0] + bb[1]) / 2
-            xs.append(c.x)
-            ys.append(c.y)
-
-    def span(a):
-        a = sorted(a)
-        n = len(a)
-        lo, hi = (a[int(n * 0.05)], a[min(n - 1, int(n * 0.95))]) if n > 20 else (a[0], a[-1])
-        return hi - lo
-
-    cx = sorted(xs)[len(xs) // 2]
-    cy = sorted(ys)[len(ys) // 2]
-    return max(span(xs), span(ys), 1e-3), (cx, cy)
-
-
-def find_stage(scene, meshes, H, E, ctr):
-    """Ray-cast for an open, flat spot with a wall/house front behind it."""
-    dg = bpy.context.evaluated_depsgraph_get()
-    top = max(wbbox([o])[1].z for o in meshes) + 10
-    down = Vector((0, 0, -1))
-    step = 0.06 * E
-    hits = []
-    for i in range(-4, 5):
-        for j in range(-4, 5):
-            origin = Vector((ctr[0] + i * step, ctr[1] + j * step, top))
-            ok, loc, nrm, _i, _o, _m = scene.ray_cast(dg, origin, down)
-            if ok:
-                hits.append((loc, nrm))
-    if not hits:
-        return None
-    zs = sorted(h[0].z for h in hits)
-    ground = zs[len(zs) // 4]
-    dirs = [Vector((math.cos(k * math.tau / 16), math.sin(k * math.tau / 16), 0)) for k in range(16)]
-    best = None
-    for loc, nrm in hits:
-        if abs(loc.z - ground) > 0.8 * H or nrm.z < 0.85:
-            continue
-        eye = loc + Vector((0, 0, 0.9 * H))
-        info = []
-        for d in dirs:
-            ok, l2, n2, _i, _o, _m = scene.ray_cast(dg, eye, d)
-            info.append(((l2 - eye).length, n2) if ok else (1e9, None))
-        if min(x[0] for x in info) < 2.5 * H:
-            continue
-        for k, d in enumerate(dirs):
-            dist, n = info[k]
-            if not (8 * H <= dist <= 45 * H) or info[(k + 8) % 16][0] < 8 * H:
-                continue
-            facing = 1.0 if (n is not None and abs(n.z) < 0.4 and n.dot(-d) > 0.3) else 0.0
-            score = 2 * facing - abs(dist - 16 * H) / H * 0.1
-            if best is None or score > best[0]:
-                best = (score, loc.copy(), -d)
-    if best:
-        log("stage found at", tuple(round(v, 1) for v in best[1]), "score", round(best[0], 2))
-        return best[1], best[2]
-    loc = min(hits, key=lambda h: (h[0].x - ctr[0]) ** 2 + (h[0].y - ctr[1]) ** 2)[0]
-    log("no ideal stage - using map centre")
-    return loc.copy(), Vector((0, -1, 0))
-
-
-def cull_map(meshes, S, R):
-    """Hide objects beyond radius R and slice big map meshes down to a disc of radius R."""
-    hidden = trimmed = 0
-    for o in meshes:
-        bb = wbbox([o])
-        if not bb:
-            continue
-        dx = max(bb[0].x - S.x, 0.0, S.x - bb[1].x)
-        dy = max(bb[0].y - S.y, 0.0, S.y - bb[1].y)
-        if math.hypot(dx, dy) > R:
-            o.hide_render = o.hide_viewport = True
-            hidden += 1
-            continue
-        me = o.data
-        n = len(me.polygons)
-        if me.users > 1 or n < 200:
-            continue
-        cen = np.empty(n * 3, dtype=np.float32)
-        me.polygons.foreach_get("center", cen)
-        cen = cen.reshape(n, 3)
-        m = np.array(o.matrix_world)
-        wx = cen[:, 0] * m[0, 0] + cen[:, 1] * m[0, 1] + cen[:, 2] * m[0, 2] + m[0, 3]
-        wy = cen[:, 0] * m[1, 0] + cen[:, 1] * m[1, 1] + cen[:, 2] * m[1, 2] + m[1, 3]
-        far = np.hypot(wx - S.x, wy - S.y) > R
-        if not far.any():
-            continue
-        bm = bmesh.new()
-        bm.from_mesh(me)
-        bm.faces.ensure_lookup_table()
-        bmesh.ops.delete(bm, geom=[bm.faces[i] for i in np.nonzero(far)[0]], context="FACES")
-        bm.to_mesh(me)
-        bm.free()
-        me.update()
-        trimmed += 1
-    log(f"culling radius {R:.1f}: hidden {hidden} objects, trimmed {trimmed} big meshes")
-
-
-def add_far_ground(S, R, H):
-    """Flat green plane just under the map so the trimmed edge never shows."""
-    size = R * 8
-    box("FarGround", (size, size, 0.2 * H), (S.x, S.y, S.z - 0.1 * H - 0.03 * H), "#5FB760", 0.9)
-
-
-def build_park():
-    """Procedural fallback environment (used only if no map could be imported)."""
-    box("Baseplate", (60, 60, 1), (0, 0, -0.5), "#3FA83F", 0.8)
-    box("Path", (4, 60, 0.05), (0, 0, 0.025), "#B8B8C0", 0.8)
-    for i, (x, y) in enumerate([(-6, 6), (6.5, 9), (-8, 14), (8, 3), (-5, 18), (5, 20)]):
-        h = 3.0 + (i % 3) * 0.6
-        box(f"Trunk_{i}", (0.9, 0.9, h), (x, y, h / 2), "#7A4A21")
-        box(f"Leaves_{i}", (3.2, 3.2, 2.2), (x, y, h + 0.9), "#1F8A3A")
-    for i, (x, y) in enumerate([(-3.2, -2.5), (3.4, -3.0), (-4.6, 2.5), (4.4, 4.5)]):
-        box(f"Block_{i}", (1.2, 1.2, 1.2), (x, y, 0.6), ["#FF4D4D", "#FFC93C", "#4D96FF", "#B46BFF"][i])
-
-
-# ------------------------------------------------------------ naming helpers
-def tokens(name):
-    return [t.lower() for t in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", name)]
-
-
-def classify(name):
-    """Return (part, side) from an object/bone/material name."""
-    t = tokens(name)
-    j = "".join(t)
-    side = None
-    if "left" in t or "l" in t or j.startswith("left"):
-        side = "L"
-    elif "right" in t or "r" in t or j.startswith("right"):
-        side = "R"
-    part = None
-    if "head" in j:
-        part = "head"
-    elif "arm" in j and "armor" not in j and not re.search(r"lower|fore|hand|wrist|finger", j):
-        part = "arm"
-    elif re.search(r"leg|thigh", j) and not re.search(r"lower|foot|calf|shin", j):
-        part = "leg"
-    elif re.search(r"torso|chest|body", j):
-        part = "torso"
-    return part, side
-
-
-SKIP_NAMES = re.compile(r"hair|hat|acc|face|eye|mouth|brow|rootpart|hitbox", re.I)
-
-
-def part_mesh(objs, part, side=None):
-    for o in objs:
-        if o.type == "MESH" and not SKIP_NAMES.search(o.name):
-            p, s = classify(o.name)
-            if p == part and (side is None or s == side):
-                return o
-    return None
-
-
-def find_bones(rig):
-    found = {}
-    for pb in rig.pose.bones:
-        part, side = classify(pb.name)
-        key = None
-        if part == "head":
-            key = "head"
-        elif part == "arm" and side:
-            key = "arm" + side
-        elif part == "leg" and side:
-            key = "leg" + side
-        elif part == "torso":
-            key = "torso"
-        if key:
-            z = (rig.matrix_world @ pb.bone.head_local).z
-            if key not in found or z > found[key][0]:
-                found[key] = (z, pb)
-    return {k: v[1] for k, v in found.items()}
-
-
-# ------------------------------------------------------------ characters
-def select_rig_group(objs):
-    objs = [o for o in objs if o.type not in ("CAMERA", "LIGHT")]
-    arms = [o for o in objs if o.type == "ARMATURE"]
-    if not arms:
-        drop(objs)
-        return None
-
-    def members(a):
-        res = [a]
-        for o in objs:
-            if o is a:
-                continue
-            p, hit = o, False
-            while p is not None:
-                if p is a:
-                    hit = True
-                    break
-                p = p.parent
-            if not hit and o.type == "MESH":
-                hit = any(m.type == "ARMATURE" and m.object is a for m in o.modifiers)
-            if hit:
-                res.append(o)
-        return res
-
-    groups = [(a, members(a)) for a in arms]
-
-    def score(g):
-        a, m = g
-        text = (a.name + " " + " ".join(o.name for o in m)).lower()
-        return (0 if "r6" in text else 1, abs(len(a.data.bones) - 7), -sum(o.type == "MESH" for o in m))
-
-    groups.sort(key=score)
-    a, m = groups[0]
-    if not any(o.type == "MESH" for o in m):
-        drop(objs)
-        return None
-    keep = set(m)
-    if len(groups) == 1:  # rigid parts that are not parented to the armature
-        keep |= {o for o in objs if o.type in ("MESH", "EMPTY", "ARMATURE")}
-    drop([o for o in objs if o not in keep])
-    return list(keep)
-
-
-def load_real_rig():
-    files = find_files((".blend", ".fbx", ".glb", ".gltf"), include=r"starter|rig",
-                       exclude=r"hair|face|pose|accessor|lightroom|gfx|brookhaven")
-    files.sort(key=lambda p: (0 if "r6" in p.lower() else 1, 0 if p.lower().endswith(".blend") else 1, len(p)))
-    for path in files[:6]:
-        log("trying rig file:", os.path.relpath(path, ROOT))
-        objs = safe("import rig " + os.path.basename(path), import_objects, path, default=[])
-        chosen = select_rig_group(objs) if objs else None
-        if chosen:
-            return chosen
-    return None
-
-
-def duplicate_group(objs):
-    """Deep-copy a whole rig (armature + every child mesh) and remap parents/modifiers."""
-    scene = bpy.context.scene
-    mapping = {}
-    for o in objs:
-        c = o.copy()
-        if o.data is not None and o.type in ("MESH", "ARMATURE", "CURVE"):
-            c.data = o.data.copy()
-        scene.collection.objects.link(c)
-        mapping[o] = c
-    for o, c in mapping.items():
-        c.parent = mapping.get(o.parent)
-        if c.parent:
-            c.parent_type = o.parent_type
-            c.parent_bone = o.parent_bone
-            c.matrix_parent_inverse = o.matrix_parent_inverse.copy()
-        for m in c.modifiers:
-            if m.type == "ARMATURE" and m.object in mapping:
-                m.object = mapping[m.object]
-        for con in c.constraints:
-            if getattr(con, "target", None) in mapping:
-                con.target = mapping[con.target]
-    bpy.context.view_layer.update()
-    log("duplicated rig:", len(mapping), "objects")
-    return list(mapping.values())
-
-
-def build_procedural_character(tag):
-    """Blocky R6 fallback: armature + rigid box parts (left side is +X, faces -Y)."""
-    scene = bpy.context.scene
-    data = bpy.data.armatures.new(tag + "_RigData")
-    rig = bpy.data.objects.new(tag + "_Rig", data)
-    scene.collection.objects.link(rig)
-    bpy.context.view_layer.objects.active = rig
-    bpy.ops.object.mode_set(mode="EDIT")
-    defs = {
-        "Torso": ((0, 0, 2), (0, 0, 4), None),
-        "Head": ((0, 0, 4), (0, 0, 5.2), "Torso"),
-        "Left Arm": ((1.5, 0, 4), (1.5, 0, 2), "Torso"),
-        "Right Arm": ((-1.5, 0, 4), (-1.5, 0, 2), "Torso"),
-        "Left Leg": ((0.5, 0, 2), (0.5, 0, 0), "Torso"),
-        "Right Leg": ((-0.5, 0, 2), (-0.5, 0, 0), "Torso"),
-    }
-    for name, (h, t, p) in defs.items():
-        b = data.edit_bones.new(name)
-        b.head, b.tail = h, t
-        if p:
-            b.parent = data.edit_bones[p]
-    bpy.ops.object.mode_set(mode="OBJECT")
-    bpy.context.view_layer.update()
-    parts = [
-        ("Torso", (2, 1, 2), (0, 0, 3)), ("Head", (1.3, 1.3, 1.2), (0, 0, 4.6)),
-        ("Left Arm", (1, 1, 2), (1.5, 0, 3)), ("Right Arm", (1, 1, 2), (-1.5, 0, 3)),
-        ("Left Leg", (1, 1, 2), (0.5, 0, 1)), ("Right Leg", (1, 1, 2), (-0.5, 0, 1)),
+    # Blender 4.2 uses BLENDER_EEVEE_NEXT; keep safe fallback for older 4.x/3.x
+    eevee_items = [
+        item.identifier
+        for item in scene.render.bl_rna.properties["engine"].enum_items
     ]
-    objs = [rig]
-    for name, size, loc in parts:
-        o = box(f"{tag}_{name}", size, loc, "#FFD02B")
-        b = data.bones[name]
-        o.parent = rig
-        o.parent_type = "BONE"
-        o.parent_bone = name
-        # bone parenting is relative to the bone TAIL
-        o.matrix_parent_inverse = (rig.matrix_world @ b.matrix_local @ Matrix.Translation((0, b.length, 0))).inverted()
-        objs.append(o)
-    return objs
+    if "BLENDER_EEVEE_NEXT" in eevee_items:
+        scene.render.engine = "BLENDER_EEVEE_NEXT"
+    elif "BLENDER_EEVEE" in eevee_items:
+        scene.render.engine = "BLENDER_EEVEE"
+
+    eevee = scene.eevee
+    if hasattr(eevee, "taa_render_samples"):
+        eevee.taa_render_samples = 16
+    if hasattr(eevee, "use_taa_reprojection"):
+        eevee.use_taa_reprojection = False
+    if hasattr(eevee, "use_raytracing"):
+        eevee.use_raytracing = False
+    if hasattr(eevee, "use_shadows"):
+        eevee.use_shadows = True
+
+    scene.render.resolution_x = RES_X
+    scene.render.resolution_y = RES_Y
+    scene.render.resolution_percentage = 100
+    scene.render.use_persistent_data = True
+
+    # Bright vibrant Roblox color management
+    scene.view_settings.view_transform = "Standard"
+    scene.view_settings.look = "Medium High Contrast"
+    scene.view_settings.exposure = 0.05
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    scene.render.filepath = RAW_VIDEO_PATH
+    scene.render.image_settings.file_format = "FFMPEG"
+    scene.render.ffmpeg.format = "MPEG4"
+    scene.render.ffmpeg.codec = "H264"
+    scene.render.ffmpeg.constant_rate_factor = "MEDIUM"
+    scene.render.ffmpeg.ffmpeg_preset = "REALTIME"
+    scene.render.ffmpeg.gopsize = 12
+    scene.render.ffmpeg.audio_codec = "NONE"
 
 
-def pick_face(hints, seed):
-    pngs = find_files((".png",), include=r"face",
-                      exclude=r"normal|rough|metal|height|bump|icon|preview|thumb|template|_n\.")
-    if not pngs:
-        return None
-    for h in hints:
-        m = [p for p in pngs if re.search(h, os.path.basename(p).lower())]
-        if m:
-            return m[seed % len(m)]
-    return random.Random(seed).choice(pngs)
-
-
-def add_face(char, png):
-    scene = bpy.context.scene
-    head = part_mesh(char.objs, "head")
-    bb = wbbox([head]) if head else None
-    if not bb:
-        return
-    c = (bb[0] + bb[1]) / 2
-    size = bb[1].z - bb[0].z
-    corners = [Vector((x, y, z)) for x in (bb[0].x, bb[1].x) for y in (bb[0].y, bb[1].y) for z in (bb[0].z, bb[1].z)]
-    front = max((p - c).dot(char.f) for p in corners)
-    s = size * 0.95
-    mesh = bpy.data.meshes.new(char.tag + "_FaceMesh")
-    mesh.from_pydata([(-s / 2, 0, -s / 2), (s / 2, 0, -s / 2), (s / 2, 0, s / 2), (-s / 2, 0, s / 2)], [], [(0, 1, 2, 3)])
-    uv = mesh.uv_layers.new(name="UVMap")
-    for i, p in enumerate([(0, 0), (1, 0), (1, 1), (0, 1)]):
-        uv.data[i].uv = p
-    plane = bpy.data.objects.new(char.tag + "_Face", mesh)
-    scene.collection.objects.link(plane)
-    plane.location = c + char.f * (front + 0.02 * size)
-    plane.rotation_euler.z = math.atan2(char.f.y, char.f.x) + math.pi / 2
-    mat = bpy.data.materials.new(char.tag + "_FaceMat")
+# ---------------------------------------------------------------------------
+# MATERIAL HELPERS (BLENDER 4.2 SAFE)
+# ---------------------------------------------------------------------------
+def make_material(name, color=(0.8, 0.8, 0.8, 1.0), roughness=0.45, metallic=0.0, emission=None, alpha=1.0):
+    mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
     nt = mat.node_tree
-    bsdf = nt.nodes["Principled BSDF"]
-    tex = nt.nodes.new("ShaderNodeTexImage")
-    tex.image = bpy.data.images.load(png)
-    tex.extension = "CLIP"
-    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
-    nt.links.new(tex.outputs["Color"], bsdf.inputs["Emission Color"])   # self-lit => crisp, never washed out
-    nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
-    bsdf.inputs["Emission Strength"].default_value = 1.0
-    bsdf.inputs["Roughness"].default_value = 0.9
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    bsdf.inputs["Base Color"].default_value = color
+    bsdf.inputs["Roughness"].default_value = roughness
+    bsdf.inputs["Metallic"].default_value = metallic
+
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.35
+    if emission is not None and "Emission Color" in bsdf.inputs:
+        bsdf.inputs["Emission Color"].default_value = emission
+        if "Emission Strength" in bsdf.inputs:
+            bsdf.inputs["Emission Strength"].default_value = 1.0
+    if alpha < 1.0:
+        bsdf.inputs["Alpha"].default_value = alpha
+        if hasattr(mat, "blend_method"):
+            mat.blend_method = "BLEND"
+
+    return mat
+
+
+def make_face_material(name, image_path=None, fallback_color=(0.1, 0.1, 0.1, 1.0)):
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    bsdf.inputs["Roughness"].default_value = 0.35
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.15
+
     if hasattr(mat, "blend_method"):
         mat.blend_method = "BLEND"
-    mat.use_backface_culling = False
-    mesh.materials.append(mat)
-    bpy.context.view_layer.update()
-    plane.parent = head
-    plane.matrix_parent_inverse = head.matrix_world.inverted()
-    char.objs.append(plane)
-    log(char.tag, "face:", os.path.basename(png))
+
+    if image_path and os.path.isfile(image_path):
+        try:
+            img = bpy.data.images.load(image_path, check_existing=True)
+            tex = nt.nodes.new("ShaderNodeTexImage")
+            tex.image = img
+            tex.extension = "CLIP"
+            nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+            nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+            return mat
+        except Exception as exc:
+            print(f"[WARN] Could not load face image {image_path}: {exc}")
+
+    bsdf.inputs["Base Color"].default_value = fallback_color
+    return mat
 
 
-def add_face_fallback(char):
-    head = part_mesh(char.objs, "head")
-    bb = wbbox([head]) if head else None
-    if not bb:
-        return
-    c = (bb[0] + bb[1]) / 2
-    h = bb[1].z - bb[0].z
-    front = max((p - c).dot(char.f) for p in
-                [Vector((x, y, z)) for x in (bb[0].x, bb[1].x) for y in (bb[0].y, bb[1].y) for z in (bb[0].z, bb[1].z)])
-    right = char.l * -1
-    for nm, off, sz in (("EyeL", char.l * 0.2 * h, (0.14, 0.04, 0.25)), ("EyeR", right * 0.2 * h, (0.14, 0.04, 0.25)),
-                        ("Mouth", Vector((0, 0, -0.28 * h)), (0.4, 0.04, 0.08))):
-        o = box(f"{char.tag}_{nm}", (sz[0] * h, sz[1] * h, sz[2] * h), c + char.f * (front + 0.02 * h) + off + Vector((0, 0, 0.1 * h)), "#111111")
-        o.rotation_euler.z = math.atan2(char.f.y, char.f.x) + math.pi / 2
-        bpy.context.view_layer.update()
-        o.parent = head
-        o.matrix_parent_inverse = head.matrix_world.inverted()
-        char.objs.append(o)
+# ---------------------------------------------------------------------------
+# FACE TEXTURE DISCOVERY & PROCEDURAL FALLBACK FACES
+# ---------------------------------------------------------------------------
+def generate_procedural_face_png(filepath, expr):
+    """Generates crisp 256x256 RGBA Roblox-style cartoon face PNGs as fallback."""
+    import zlib
+
+    w, h = 256, 256
+    buf = bytearray(w * h * 4)
+
+    def put_px(x, y, r, g, b, a=255):
+        if 0 <= x < w and 0 <= y < h:
+            idx = (y * w + x) * 4
+            buf[idx] = r
+            buf[idx + 1] = g
+            buf[idx + 2] = b
+            buf[idx + 3] = a
+
+    def draw_circle(cx, cy, rad, col):
+        r2 = rad * rad
+        for py in range(int(cy - rad - 1), int(cy + rad + 2)):
+            for px in range(int(cx - rad - 1), int(cx + rad + 2)):
+                if (px - cx) ** 2 + (py - cy) ** 2 <= r2:
+                    put_px(px, py, *col)
+
+    def draw_ellipse(cx, cy, rx, ry, col):
+        for py in range(int(cy - ry - 1), int(cy + ry + 2)):
+            for px in range(int(cx - rx - 1), int(cx + rx + 2)):
+                if ((px - cx) / rx) ** 2 + ((py - cy) / ry) ** 2 <= 1.0:
+                    put_px(px, py, *col)
+
+    def draw_line(x0, y0, x1, y1, thickness, col):
+        steps = max(abs(x1 - x0), abs(y1 - y0), 1) * 2
+        for i in range(int(steps) + 1):
+            t = i / steps
+            draw_circle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, thickness, col)
+
+    black = (18, 18, 22, 255)
+    white = (250, 250, 255, 255)
+    red = (225, 45, 55, 255)
+    pink = (245, 115, 135, 255)
+
+    if expr == "sleep":
+        # Closed curved sleepy eyes + tiny open snore mouth
+        draw_line(58, 104, 102, 112, 6, black)
+        draw_line(154, 112, 198, 104, 6, black)
+        draw_circle(128, 174, 14, black)
+        draw_circle(128, 174, 8, pink)
+    elif expr in ("angry", "scream"):
+        # Huge wide cartoon eyes or sharp brows + screaming mouth
+        draw_line(52, 72, 108, 96, 8, black)
+        draw_line(204, 72, 148, 96, 8, black)
+        if expr == "scream":
+            draw_ellipse(82, 112, 22, 26, white)
+            draw_ellipse(174, 112, 22, 26, white)
+            draw_circle(82, 114, 9, black)
+            draw_circle(174, 114, 9, black)
+            draw_ellipse(128, 186, 52, 34, black)
+            draw_ellipse(128, 194, 38, 18, red)
+            draw_ellipse(128, 162, 42, 9, white)
+        else:
+            draw_ellipse(82, 114, 16, 20, black)
+            draw_ellipse(174, 114, 16, 20, black)
+            draw_circle(86, 108, 5, white)
+            draw_circle(178, 108, 5, white)
+            draw_line(88, 188, 128, 174, 7, black)
+            draw_line(128, 174, 168, 188, 7, black)
+    elif expr == "shock":
+        draw_ellipse(80, 108, 24, 28, white)
+        draw_ellipse(176, 108, 24, 28, white)
+        draw_circle(80, 108, 8, black)
+        draw_circle(176, 108, 8, black)
+        draw_ellipse(128, 182, 24, 30, black)
+    elif expr == "smile":
+        draw_ellipse(82, 105, 14, 20, black)
+        draw_ellipse(174, 105, 14, 20, black)
+        draw_circle(86, 98, 5, white)
+        draw_circle(178, 98, 5, white)
+        for a in range(15, 166):
+            rad = math.radians(a)
+            px = 128 + math.cos(rad) * 44
+            py = 148 + math.sin(rad) * 32
+            draw_circle(px, py, 6, black)
+    else:  # neutral / deadpan
+        draw_line(58, 78, 104, 82, 6, black)
+        draw_line(152, 82, 198, 78, 6, black)
+        draw_ellipse(82, 108, 14, 18, black)
+        draw_ellipse(174, 108, 14, 18, black)
+        draw_circle(86, 102, 4, white)
+        draw_circle(178, 102, 4, white)
+        draw_line(96, 176, 160, 176, 6, black)
+
+    # Encode minimal RGBA PNG
+    raw_rows = bytearray()
+    stride = w * 4
+    for y in range(h):
+        raw_rows.append(0)
+        raw_rows.extend(buf[y * stride : (y + 1) * stride])
+
+    def png_chunk(tag, data):
+        chunk = tag + data
+        return (
+            struct.pack(">I", len(data))
+            + chunk
+            + struct.pack(">I", zlib.crc32(chunk) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), 6)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b"")
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+    with open(filepath, "wb") as f:
+        f.write(png_bytes)
 
 
-HAIR_RE = re.compile(r"hair|hat|cap|beanie|crown|helmet|wig|bun|pony|afro|spike|fringe|bangs", re.I)
+def discover_face_textures():
+    """Scans Altiwyres New Faces & Roblox HD Faces, matching expressions or generating fallbacks."""
+    all_imgs = []
+    for folder in (ALT_FACES_DIR, HD_FACES_DIR, ASSETS_DIR):
+        if os.path.isdir(folder):
+            for ext in ("*.png", "*.PNG", "*.jpg", "*.JPG", "*.webp"):
+                all_imgs.extend(glob.glob(os.path.join(folder, "**", ext), recursive=True))
 
+    # Deduplicate while preserving order
+    seen = set()
+    unique_imgs = []
+    for p in all_imgs:
+        norm = os.path.abspath(p)
+        if norm not in seen and "face" in norm.lower():
+            seen.add(norm)
+            unique_imgs.append(norm)
+    if not unique_imgs:
+        unique_imgs = list(dict.fromkeys(os.path.abspath(p) for p in all_imgs))
 
-def add_hair(char, idx):
-    scene = bpy.context.scene
-    head = part_mesh(char.objs, "head")
-    if not head:
-        log(char.tag, "no head mesh - skipping hair")
-        return
-    files = find_files((".fbx", ".obj", ".glb", ".gltf", ".blend"), include=r"avatar",
-                       exclude=r"rig|pose|face|r6|r15")
-    files = [p for p in files if os.path.getsize(p) < 30_000_000]
-    named = [p for p in files if HAIR_RE.search(os.path.basename(p))]
-    if named:
-        k = idx % len(named)
-        named = named[k:] + named[:k]
-    order = named + [p for p in files if p not in named]
-    for path in order[:10]:
-        objs = [o for o in safe("import accessory", import_objects, path, default=[])
-                if o.type not in ("CAMERA", "LIGHT", "ARMATURE")]
-        meshes = [o for o in objs if o.type == "MESH"]
-        pick = [o for o in meshes if HAIR_RE.search(o.name)]
-        if pick:
-            pick = [pick[idx % len(pick)]]
-        elif HAIR_RE.search(os.path.basename(path)):
-            pick = meshes
-        if not pick:
-            drop(objs)
-            continue
-        for o in pick:           # detach from any parent without moving
-            w = o.matrix_world.copy()
-            o.parent = None
-            o.matrix_world = w
-        drop([o for o in objs if o not in pick])
-        objs = list(pick)
-        bpy.context.view_layer.update()
-        ab, hb = wbbox(objs), wbbox([head])
-        aw = max(ab[1].x - ab[0].x, ab[1].y - ab[0].y, 1e-4)
-        hw = max(hb[1].x - hb[0].x, hb[1].y - hb[0].y)
-        s = hw * 1.15 / aw
-        grp = bpy.data.objects.new(char.tag + "_Hair", None)
-        scene.collection.objects.link(grp)
-        grp.location = Vector(((ab[0].x + ab[1].x) / 2, (ab[0].y + ab[1].y) / 2, ab[0].z))
-        bpy.context.view_layer.update()
-        inv = grp.matrix_world.inverted()
-        for o in objs:
-            o.parent = grp
-            o.matrix_parent_inverse = inv
-        grp.scale = (s, s, s)
-        grp.rotation_euler.z = math.atan2(char.f.y, char.f.x) + math.pi / 2
-        grp.location = Vector(((hb[0].x + hb[1].x) / 2, (hb[0].y + hb[1].y) / 2,
-                               hb[1].z - 0.3 * (hb[1].z - hb[0].z)))
-        bpy.context.view_layer.update()
-        grp.parent = head
-        grp.matrix_parent_inverse = head.matrix_world.inverted()
-        char.objs += objs + [grp]
-        log(char.tag, "hair:", os.path.basename(path), [o.name for o in objs])
-        return
-    log(char.tag, "no hair mesh found in AvatarPack")
+    keywords = {
+        "neutral": ["neutral", "default", "stare", "plain", "serious", "bruh", "chill", "smug"],
+        "smile": ["smile", "happy", "grin", "smirk", "joy", "laugh", "wink"],
+        "angry": ["angry", "mad", "grump", "rage", "annoy", "frown"],
+        "scream": ["scream", "yell", "shout", "mouth", "roar", "rage", "shock"],
+        "shock": ["shock", "surprised", "scared", "panic", "omg", "wide", "dizzy"],
+        "sleep": ["sleep", "tired", "nap", "snore", "zzz", "closed", "blink"],
+    }
 
+    fallback_dir = os.path.join(OUTPUT_DIR, "_fallback_faces")
+    chosen = {}
 
-def recolor(char, shirt, pants, skin):
-    for o in char.objs:
-        if o.type != "MESH" or SKIP_NAMES.search(o.name):
-            continue
-        part, _ = classify(o.name)
-        color = {"head": skin, "arm": skin, "torso": shirt, "leg": pants}.get(part)
-        if color:
-            o.data.materials.clear()
-            o.data.materials.append(material(color, 0.5))
-
-
-def setup_char(tag, objs, S, f, rgt, H, height_mult, lateral, turn, colors, face_png, hair_idx):
-    scene = bpy.context.scene
-    for o in objs:
-        if re.search(r"rootpart|hitbox", o.name.lower()):
-            o.hide_render = o.hide_viewport = True
-    bpy.context.view_layer.update()
-    rig = next((o for o in objs if o.type == "ARMATURE"), None)
-    vis = [o for o in objs if o.type == "MESH" and not o.hide_render]
-    bb = wbbox(vis)
-    height = max(bb[1].z - bb[0].z, 1e-4)
-    feet = Vector(((bb[0].x + bb[1].x) / 2, (bb[0].y + bb[1].y) / 2, bb[0].z))
-    root = bpy.data.objects.new(tag + "_Root", None)
-    scene.collection.objects.link(root)
-    root.location = feet
-    bpy.context.view_layer.update()
-    inv = root.matrix_world.inverted()
-    oset = set(objs)
-    for o in objs:
-        if o.parent not in oset:
-            o.parent = root
-            o.matrix_parent_inverse = inv
-    bpy.context.view_layer.update()
-
-    bones = find_bones(rig) if rig else {}
-    f0 = Vector((0, -1, 0))  # native facing; detected from the arm bones when possible
-    if "armL" in bones and "armR" in bones:
-        d = (rig.matrix_world @ bones["armL"].bone.head_local) - (rig.matrix_world @ bones["armR"].bone.head_local)
-        d.z = 0
-        if d.length > 1e-4:
-            f0 = d.cross(UP).normalized()
-    f_t = Quaternion(UP, deg(turn)) @ f
-    yaw = math.atan2(f_t.y, f_t.x) - math.atan2(f0.y, f0.x)
-    k = H * height_mult / height
-    root.rotation_mode = "QUATERNION"
-    root.rotation_quaternion = Quaternion(UP, yaw)
-    root.scale = (k, k, k)
-    root.location = S + rgt * lateral * H
-    bpy.context.view_layer.update()
-
-    char = types.SimpleNamespace(
-        tag=tag, root=root, rig=rig, objs=objs, k=k, base_loc=root.location.copy(), base_yaw=yaw,
-        f0=f0, l0=UP.cross(f0), f=f_t, l=UP.cross(f_t), pb={}, pivot_a={}, H=H)
-    log(tag, "height", round(height, 3), "scale", round(k, 4), "bones", sorted(bones),
-        "meshes", sorted(o.name for o in objs if o.type == "MESH"))
-    if rig:
-        rig.data.pose_position = "POSE"
-        char.W3 = rig.matrix_world.to_3x3().normalized()
-        char.Winv = char.W3.inverted()
-        mw_inv = rig.matrix_world.inverted()
-        for key in ("armL", "armR", "head"):
-            if key == "head" and not part_mesh(objs, "head"):
-                continue
-            if key in bones:
-                char.pb[key] = bones[key]
-                char.pivot_a[key] = mw_inv @ pivot_for(char, bones[key], key)
-    recolor(char, *colors)
-    if face_png:
-        safe(tag + " face", add_face, char, face_png)
-    else:
-        safe(tag + " fallback face", add_face_fallback, char)
-    safe(tag + " hair", add_hair, char, hair_idx)
-    return char
-
-
-def pivot_for(char, pb, key):
-    mesh = None
-    if key.startswith("arm"):
-        mesh = part_mesh(char.objs, "arm", key[3])
-    elif key == "head":
-        mesh = part_mesh(char.objs, "head")
-    bb = wbbox([mesh]) if mesh else None
-    if bb:
-        c = (bb[0] + bb[1]) / 2
-        return Vector((c.x, c.y, bb[0].z if key == "head" else bb[1].z))
-    mw = char.rig.matrix_world
-    h, t = mw @ pb.bone.head_local, mw @ pb.bone.tail_local
-    if key == "head":
-        return h if h.z <= t.z else t
-    return h if h.z >= t.z else t
-
-
-# ------------------------------------------------------------ posing
-def pose_bone(char, key, q_world, thick=None, frame=1):
-    """Rotate a bone about its pivot by a WORLD-space rotation (rig-agnostic)."""
-    if key not in char.pb:
-        return
-    pb = char.pb[key]
-    ra = char.Winv @ q_world.to_matrix() @ char.W3
-    p = char.pivot_a[key]
-    t = Matrix.Translation(p) @ ra.to_4x4() @ Matrix.Translation(-p)
-    rest = pb.bone.matrix_local
-    basis = rest.inverted() @ t @ rest
-    if thick:
-        basis = basis @ Matrix.Diagonal((thick, 1.0, thick, 1.0))
-    pb.rotation_mode = "QUATERNION"
-    pb.matrix_basis = basis
-    for path in ("location", "rotation_quaternion", "scale"):
-        pb.keyframe_insert(path, frame=frame)
-
-
-def arm_q(char, side, lat, fwd):
-    s = 1.0 if side == "L" else -1.0
-    return Quaternion(char.l, -deg(fwd)) @ Quaternion(char.f, s * deg(lat))
-
-
-def head_q(char, yaw, pitch, roll):
-    return Quaternion(UP, deg(yaw)) @ Quaternion(char.l, deg(pitch)) @ Quaternion(char.f, deg(roll))
-
-
-def key_root(char, fr, off, yaw=0.0, pitch=0.0, roll=0.0, sz=1.0):
-    r = char.root
-    sxy = 1.0 / math.sqrt(max(sz, 0.05))
-    r.location = char.base_loc + off
-    r.rotation_mode = "QUATERNION"
-    r.rotation_quaternion = (Quaternion(UP, char.base_yaw + deg(yaw)) @ Quaternion(char.l0, deg(pitch))
-                             @ Quaternion(char.f0, deg(roll)))
-    r.scale = (char.k * sxy, char.k * sxy, char.k * sz)
-    for path in ("location", "rotation_quaternion", "scale"):
-        r.keyframe_insert(path, frame=fr)
-
-
-def giant_frame(fr):
-    t = fr / FPS
-    lat = curve(fr, [(1, 6), (44, 6), (68, 38), (80, 150), (95, 150), (97, 176), (100, 12),
-                     (106, 24), (120, 14), (128, 40), (150, 40)])
-    if 80 <= fr <= 96:
-        lat += 5 * math.sin(2 * math.pi * 9 * t)
-    if fr >= 122:
-        lat += 7 * math.sin(2 * math.pi * 1.2 * t)
-    fwd = curve(fr, [(1, 0), (97, 0), (100, 55), (106, 35), (120, 30), (128, 0), (150, 0)])
-    thick = curve(fr, [(1, 1.0), (60, 1.0), (80, 1.65), (100, 1.5), (150, 1.5)])
-    pitch = curve(fr, [(1, 0), (88, 0), (96, -10), (100, 14), (110, 3), (122, 0)])
-    sz = curve(fr, [(1, 1.0), (96, 1.04), (100, 0.86), (105, 1.0), (150, 1.0)])
-    sz += spring((fr - IMPACT) / FPS, 0.05, 6, 3.5) + 0.01 * math.sin(2 * math.pi * 0.8 * t)
-    hop = 0.05 * abs(math.sin(2 * math.pi * 3 * t)) if 80 <= fr <= 95 else 0.0
-    yaw = curve(fr, [(1, 0), (40, 0), (60, -18), (78, 0), (150, 0)])
-    head_pitch = curve(fr, [(1, 0), (78, -8), (95, -8), (100, 12), (112, 0)])
-    return lat, fwd, thick, pitch, sz, hop, yaw, head_pitch
-
-
-def animate_characters(giant, normal, S, f, rgt, H):
-    """Returns normal_pos(fr) for the follow camera; keys everything."""
-
-    def normal_motion(fr):
-        off, pitch, yaw, sz = Vector((0, 0, 0)), 0.0, 0.0, 1.0
-        if fr >= 60:
-            off += -rgt * H * 0.18 * sstep((fr - 60) / 36.0)
-        u = (fr - IMPACT) / 24.0
-        if u >= 0:
-            e = ease_out(min(u, 1.0))
-            off += -rgt * 0.5 * H * e + f * 1.1 * H * e
-            if u <= 1:
-                off += UP * 2.4 * H * 4 * u * (1 - u)
-                pitch = 720 * sstep(u)
-                sz = 1.0 + 0.12 * math.sin(math.pi * u)
-            else:
-                dt = (fr - IMPACT - 24) / FPS
-                sz = curve(fr, [(IMPACT + 24, 0.78), (IMPACT + 32, 1.0)]) + spring(dt, 0.05, 5, 3)
-                yaw = 18 * spring(dt, 1.0, 1.2, 1.6)
-        return off, pitch, yaw, sz
-
-    for fr in range(1, FRAMES + 1):
-        t = fr / FPS
-        # ---- giant
-        lat, fwd, thick, pitch, sz, hop, yaw, hp = giant_frame(fr)
-        pose_bone(giant, "armL", arm_q(giant, "L", lat, fwd), thick, fr)
-        pose_bone(giant, "armR", arm_q(giant, "R", lat, fwd), thick, fr)
-        pose_bone(giant, "head", head_q(giant, 0, hp, 0), None, fr)
-        key_root(giant, fr, UP * hop * H * GIANT, yaw, pitch, 0, sz)
-
-        # ---- normal
-        pre = fr < IMPACT
-        u = (fr - IMPACT) / 24.0
-        scratch = curve(fr, [(1, 0), (12, 0), (20, 1), (54, 1), (62, 0)])
-        l_lat, l_fwd = lerp(6, 25, scratch), scratch * (140 + 7 * math.sin(2 * math.pi * 3 * t))
-        r_lat = curve(fr, [(1, 8), (30, 8), (38, 35), (58, 35), (66, 22), (96, 28)])
-        r_lat += 5 * math.sin(2 * math.pi * 2 * t) if 30 <= fr <= 60 else 0.0
-        r_fwd = 0.0
-        if 80 <= fr < IMPACT:
-            r_lat += 3 * math.sin(2 * math.pi * 12 * t)
-        h_yaw = curve(fr, [(1, 0), (20, 16), (96, 16)])
-        h_roll = 12 * math.sin(2 * math.pi * 0.9 * t)
-        h_pitch = 0.0
-        if not pre:
-            if u <= 1:   # flailing in the air
-                w = math.sin(2 * math.pi * 3 * t)
-                l_lat = r_lat = 100 + 55 * w
-                l_fwd = r_fwd = 40 * math.sin(2 * math.pi * 3 * t + 1)
-                h_yaw, h_roll, h_pitch = 0, 20 * w, -15
-            else:        # dizzy after landing
-                dt = (fr - IMPACT - 24) / FPS
-                l_lat = r_lat = curve(fr, [(IMPACT + 24, 90), (IMPACT + 40, 15), (150, 15)])
-                l_fwd = r_fwd = 0
-                h_yaw, h_roll = 0, 25 * spring(dt, 1.0, 1.0, 1.5) + 8 * math.sin(2 * math.pi * 1.5 * t)
-        pose_bone(normal, "armL", arm_q(normal, "L", l_lat, l_fwd), None, fr)
-        pose_bone(normal, "armR", arm_q(normal, "R", r_lat, r_fwd), None, fr)
-        pose_bone(normal, "head", head_q(normal, h_yaw, h_pitch, h_roll), None, fr)
-        off, n_pitch, n_yaw, n_sz = normal_motion(fr)
-        n_roll = 1.5 * math.sin(2 * math.pi * 12 * t) if 80 <= fr < IMPACT else 0.0
-        key_root(normal, fr, off, n_yaw, n_pitch, n_roll, n_sz)
-
-    def normal_pos(fr):
-        return normal.base_loc + normal_motion(fr)[0] + UP * H * 1.0
-
-    return normal_pos
-
-
-# ------------------------------------------------------------ camera
-def animate_camera(scene, S, f, rgt, H, normal_pos):
-    cd = bpy.data.cameras.new("Cam")
-    cd.sensor_fit = "VERTICAL"
-    cd.sensor_height = 36.0
-    cd.clip_start = max(0.01, 0.05 * H)
-    cd.clip_end = max(1000.0, 400 * H)
-    cam = bpy.data.objects.new("Cam", cd)
-    scene.collection.objects.link(cam)
-    scene.camera = cam
-
-    def P(x, y, z):
-        return S + rgt * x * H + f * y * H + UP * z * H
-
-    # (first, last, pos0, pos1, target0, target1, lens0, lens1, roll_deg, follow)
-    shots = [
-        (1, 28, (0.15, 6.9, 2.2), (0.05, 6.2, 2.0), (0.1, 0, 1.7), (0.1, 0, 1.7), 35, 35, 0, False),   # wide establish
-        (29, 58, (-1.6, 4.2, 1.5), (-1.2, 2.4, 1.25), (-0.95, 0, 1.15), (-0.95, 0, 1.2), 40, 50, 0, False),  # push-in on confused guy
-        (59, 78, (1.2, 3.8, 0.35), (1.1, 3.2, 0.45), (1.05, 0, 1.5), (1.05, 0, 1.7), 28, 28, 0, False),  # low-angle on giant
-        (79, 96, (0.7, 2.9, 1.9), (0.85, 2.4, 2.0), (1.05, 0, 1.7), (1.05, 0, 1.7), 35, 45, 8, False),  # dutch flex close-up
-        (97, 106, (-0.2, 5.2, 0.5), (-0.2, 4.6, 0.6), (0.1, 0, 1.3), (0.1, 0, 1.3), 30, 30, 0, False),  # slam wide
-        (107, 126, (0.3, 3.8, 0.6), (0.3, 3.8, 0.6), (0, 0, 1.0), (0, 0, 1.0), 40, 40, 0, True),       # follow the launch
-        (127, 150, (0.0, 5.6, 2.0), (0.1, 7.4, 2.6), (0.15, 0, 1.5), (0.15, 0, 1.5), 32, 32, 0, False),  # pull-out
-    ]
-    prev = None
-    for fr in range(1, FRAMES + 1):
-        s = next(x for x in shots if x[0] <= fr <= x[1])
-        u = sstep((fr - s[0]) / float(max(1, s[1] - s[0])))
-        pos = P(*[lerp(a, b, u) for a, b in zip(s[2], s[3])])
-        tgt = P(*[lerp(a, b, u) for a, b in zip(s[4], s[5])])
-        lens = lerp(s[6], s[7], u)
-        if s[9]:
-            tgt = normal_pos(fr)
-            pos = tgt + rgt * 0.3 * H + f * 3.8 * H + UP * (-0.4) * H
-        amp = 0.004 + (0.03 * math.exp(-(fr - IMPACT) / 7.0) if fr >= IMPACT else 0.0)
-        sx = amp * H * (math.sin(fr * 2.7) + 0.5 * math.sin(fr * 5.3 + 1))
-        sy = amp * H * (math.sin(fr * 3.1 + 2) + 0.5 * math.sin(fr * 6.1))
-        pos = pos + rgt * sx + UP * sy
-        if fr >= IMPACT:
-            lens += 8 * spring((fr - IMPACT) / FPS, 1.0, 9, 3)
-        roll = s[8] + (amp * 120 * math.sin(fr * 4.3) if fr >= IMPACT else 0.0)
-        q = (tgt - pos).normalized().to_track_quat("-Z", "Y") @ Quaternion((0, 0, 1), deg(roll))
-        if prev is not None and q.dot(prev) < 0:
-            q.negate()
-        prev = q.copy()
-        cam.location = pos
-        cam.rotation_mode = "QUATERNION"
-        cam.rotation_quaternion = q
-        cd.lens = lens
-        cam.keyframe_insert("location", frame=fr)
-        cam.keyframe_insert("rotation_quaternion", frame=fr)
-        cd.keyframe_insert("lens", frame=fr)
-
-
-def make_impact_ring(scene, giant, f, H):
-    bpy.ops.mesh.primitive_torus_add(major_radius=1.0, minor_radius=0.04, major_segments=48, minor_segments=8)
-    ring = bpy.context.active_object
-    ring.name = "ImpactRing"
-    ring.data.materials.append(material("#FFFFFF", 0.5, emission=1.5))
-    ring.location = giant.base_loc + f * 0.9 * H + UP * 0.05 * H
-    for fr in range(1, FRAMES + 1):
-        u = (fr - IMPACT) / 14.0
-        s = H * 6 * ease_out(u) if 0 <= u <= 1 else 0.001
-        ring.scale = (s, s, s)
-        ring.keyframe_insert("scale", frame=fr)
-
-
-# ------------------------------------------------------------ render
-def setup_render(scene):
-    if os.environ.get("RENDER_ENGINE", "EEVEE").upper() == "WORKBENCH":
-        scene.render.engine = "BLENDER_WORKBENCH"
-        scene.display.shading.light = "STUDIO"
-        scene.display.shading.color_type = "MATERIAL"
-        scene.display.shading.show_shadows = True
-        scene.display.render_aa = "8"
-    else:
-        for name in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
-            try:
-                scene.render.engine = name
+    for expr, kws in keywords.items():
+        match = None
+        for kw in kws:
+            for p in unique_imgs:
+                base = os.path.basename(p).lower()
+                if kw in base:
+                    match = p
+                    break
+            if match:
                 break
-            except TypeError:
-                continue
-        ee = scene.eevee
-        for attr, val in (("taa_render_samples", 4 if PREVIEW else 8), ("use_shadows", True),
-                          ("use_raytracing", False), ("shadow_ray_count", 1), ("shadow_step_count", 3),
-                          ("use_gtao", False), ("use_bloom", False)):
-            if hasattr(ee, attr):
-                try:
-                    setattr(ee, attr, val)
-                except Exception:
-                    pass
-    vs = scene.view_settings
-    vs.view_transform = "AgX"
-    try:
-        vs.look = "AgX - Punchy"      # vibrant Roblox colours
-    except Exception:
-        pass
-    vs.exposure = 0.0
-    vs.gamma = 1.0
-    scene.render.use_persistent_data = True   # keep textures/BVH between frames
-    scene.render.use_compositing = False      # no bloom / post nodes
-    scene.render.use_sequencer = False
-    scene.render.film_transparent = False
-    os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
-    scene.render.filepath = OUT_PATH
-    scene.render.image_settings.file_format = "FFMPEG"
-    ff = scene.render.ffmpeg
-    ff.format = "MPEG4"
-    ff.codec = "H264"
-    ff.constant_rate_factor = "MEDIUM"
-    ff.ffmpeg_preset = "GOOD"
-    ff.audio_codec = "NONE"
+        if not match:
+            # Generate crisp procedural Roblox face if no keyword match exists
+            fb_path = os.path.join(fallback_dir, f"face_{expr}.png")
+            generate_procedural_face_png(fb_path, expr)
+            match = fb_path
+        chosen[expr] = match
+
+    print("[INFO] Discovered/prepared face textures:")
+    for k, v in chosen.items():
+        print(f"  {k}: {v}")
+    return chosen
 
 
-# ------------------------------------------------------------ main
+# ---------------------------------------------------------------------------
+# GEOMETRY & R6 RIG LOADER (ASSETS + NORMALIZED HIERARCHY)
+# ---------------------------------------------------------------------------
+def create_box_mesh(name, size_x, size_y, size_z, offset=(0.0, 0.0, 0.0), bevel=0.03):
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.scale(bm, vec=(size_x, size_y, size_z), verts=bm.verts)
+    if bevel > 0.0:
+        bmesh.ops.bevel(
+            bm,
+            geom=list(bm.edges),
+            offset=bevel,
+            segments=2,
+            affect="EDGES",
+        )
+    bmesh.ops.translate(bm, vec=offset, verts=bm.verts)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
+def create_roblox_head_mesh(name, radius=0.58, height=1.05):
+    bm = bmesh.new()
+    bmesh.ops.create_cone(
+        bm,
+        cap_ends=True,
+        cap_tris=False,
+        segments=24,
+        radius1=radius,
+        radius2=radius,
+        depth=height,
+    )
+    bmesh.ops.bevel(
+        bm,
+        geom=[e for e in bm.edges if abs(e.verts[0].co.z - e.verts[1].co.z) < 0.01],
+        offset=0.14,
+        segments=3,
+        affect="EDGES",
+    )
+    bmesh.ops.translate(bm, vec=(0.0, 0.0, height * 0.5), verts=bm.verts)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
+def create_uv_plane_mesh(name, width=0.92, height=0.88):
+    bm = bmesh.new()
+    hw, hh = width * 0.5, height * 0.5
+    v0 = bm.verts.new((-hw, 0.0, -hh))
+    v1 = bm.verts.new((hw, 0.0, -hh))
+    v2 = bm.verts.new((hw, 0.0, hh))
+    v3 = bm.verts.new((-hw, 0.0, hh))
+    face = bm.faces.new((v0, v1, v2, v3))
+    uv_layer = bm.loops.layers.uv.new("UVMap")
+    uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for loop, uv in zip(face.loops, uvs):
+        loop[uv_layer].uv = uv
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
+def find_r6_rig_file():
+    if not os.path.isdir(RIG_DIR):
+        return None
+    candidates = []
+    for ext in ("*.blend", "*.fbx", "*.glb", "*.gltf", "*.obj"):
+        candidates.extend(glob.glob(os.path.join(RIG_DIR, "**", ext), recursive=True))
+
+    def rank(path):
+        name = os.path.basename(path).lower()
+        score = 0
+        if "r6" in name:
+            score += 100
+        if "starter" in name or "base" in name or "blocky" in name:
+            score += 30
+        if "r15" in name:
+            score -= 50
+        if name.endswith(".blend"):
+            score += 20
+        elif name.endswith(".fbx"):
+            score += 10
+        return -score
+
+    candidates.sort(key=rank)
+    return candidates[0] if candidates else None
+
+
+def extract_r6_limb_template_meshes():
+    """
+    Loads real R6 limb meshes from assets/Roblox Starter Rigs v1.2/,
+    normalizes scale to standard 5.0-unit R6 height facing -Y, and returns
+    a dict of template mesh data-blocks per limb (with clean fallback).
+    """
+    rig_file = find_r6_rig_file()
+    imported_objs = []
+
+    if rig_file:
+        print(f"[INFO] Loading R6 rig asset: {rig_file}")
+        before_objs = set(bpy.data.objects)
+        try:
+            ext = os.path.splitext(rig_file)[1].lower()
+            if ext == ".blend":
+                with bpy.data.libraries.load(rig_file, link=False) as (data_from, data_to):
+                    data_to.objects = list(data_from.objects)
+                tmp_col = bpy.data.collections.new("_TempRigImport")
+                bpy.context.scene.collection.children.link(tmp_col)
+                for obj in data_to.objects:
+                    if obj is not None:
+                        tmp_col.objects.link(obj)
+            elif ext == ".fbx":
+                bpy.ops.import_scene.fbx(filepath=rig_file)
+            elif ext in (".glb", ".gltf"):
+                bpy.ops.import_scene.gltf(filepath=rig_file)
+            elif ext == ".obj":
+                bpy.ops.wm.obj_import(filepath=rig_file)
+            imported_objs = [o for o in bpy.data.objects if o not in before_objs]
+        except Exception as exc:
+            print(f"[WARN] Failed loading rig asset ({exc}); using procedural R6 fallback.")
+            imported_objs = []
+
+    limb_keywords = {
+        "head": ["head"],
+        "torso": ["torso", "chest", "body"],
+        "left_arm": ["left arm", "leftarm", "l_arm", "l arm", "arm_l", "left_arm"],
+        "right_arm": ["right arm", "rightarm", "r_arm", "r arm", "arm_r", "right_arm"],
+        "left_leg": ["left leg", "leftleg", "l_leg", "l leg", "leg_l", "left_leg"],
+        "right_leg": ["right leg", "rightleg", "r_leg", "r leg", "leg_r", "right_leg"],
+    }
+
+    matched = {}
+    mesh_objs = [o for o in imported_objs if o.type == "MESH" and len(o.data.vertices) >= 8]
+
+    for limb, kws in limb_keywords.items():
+        for obj in mesh_objs:
+            nm = obj.name.lower().replace(".", " ")
+            if any(kw in nm for kw in kws):
+                # Avoid tiny accessories or face decals
+                dims = obj.dimensions
+                if max(dims) > 0.05:
+                    matched[limb] = obj
+                    break
+
+    templates = {}
+    if len(matched) >= 5:
+        print(f"[INFO] Extracted real R6 limbs from asset: {list(matched.keys())}")
+        # Compute full rig world bounds
+        all_pts = []
+        for obj in matched.values():
+            mw = obj.matrix_world
+            all_pts.extend([mw @ Vector(c) for c in obj.bound_box])
+
+        min_z = min(p.z for p in all_pts)
+        max_z = max(p.z for p in all_pts)
+        height = max(max_z - min_z, 0.001)
+        scale_factor = 5.0 / height
+
+        # Determine facing direction using left vs right arm X coordinates
+        flip_z = False
+        if "left_arm" in matched and "right_arm" in matched:
+            la_center = sum((matched["left_arm"].matrix_world @ Vector(c) for c in matched["left_arm"].bound_box), Vector()) / 8.0
+            ra_center = sum((matched["right_arm"].matrix_world @ Vector(c) for c in matched["right_arm"].bound_box), Vector()) / 8.0
+            if la_center.x < ra_center.x:
+                flip_z = True
+
+        # Bake normalized copies centered on anatomical joint pivots
+        for limb, obj in matched.items():
+            mesh_copy = obj.data.copy()
+            mesh_copy.name = f"Template_{limb}"
+            mesh_copy.materials.clear()
+            mw = obj.matrix_world.copy()
+
+            verts_world = [mw @ v.co for v in mesh_copy.vertices]
+            if flip_z:
+                verts_world = [Vector((-v.x, -v.y, v.z)) for v in verts_world]
+
+            # Scale and shift bottom to z=0
+            center_x = sum(p.x for p in all_pts) / len(all_pts)
+            center_y = sum(p.y for p in all_pts) / len(all_pts)
+            if flip_z:
+                center_x = -center_x
+                center_y = -center_y
+
+            scaled = [
+                Vector((
+                    (v.x - center_x) * scale_factor,
+                    (v.y - center_y) * scale_factor,
+                    (v.z - min_z) * scale_factor,
+                ))
+                for v in verts_world
+            ]
+
+            xs = [v.x for v in scaled]
+            ys = [v.y for v in scaled]
+            zs = [v.z for v in scaled]
+            cx = (min(xs) + max(xs)) * 0.5
+            cy = (min(ys) + max(ys)) * 0.5
+
+            if limb == "head":
+                pivot = Vector((cx, cy, min(zs)))
+            elif limb == "torso":
+                pivot = Vector((cx, cy, (min(zs) + max(zs)) * 0.5))
+            elif limb in ("left_arm", "right_arm"):
+                pivot = Vector((cx, cy, max(zs) - 0.35))
+            else:  # legs
+                pivot = Vector((cx, cy, max(zs)))
+
+            for v, sv in zip(mesh_copy.vertices, scaled):
+                v.co = sv - pivot
+            mesh_copy.update()
+            templates[limb] = mesh_copy
+
+    # Clean up temporary imported objects/collections
+    for obj in imported_objs:
+        if obj.name in bpy.data.objects:
+            bpy.data.objects.remove(obj, do_unlink=True)
+    for col in list(bpy.data.collections):
+        if col.name.startswith("_TempRigImport"):
+            bpy.data.collections.remove(col)
+
+    # Fill any missing limbs with exact Roblox R6 proportional meshes
+    if "torso" not in templates:
+        templates["torso"] = create_box_mesh("Template_torso", 2.0, 1.0, 2.0, (0.0, 0.0, 0.0), bevel=0.04)
+    if "head" not in templates:
+        templates["head"] = create_roblox_head_mesh("Template_head", radius=0.58, height=1.05)
+    if "left_arm" not in templates:
+        templates["left_arm"] = create_box_mesh("Template_left_arm", 0.95, 0.95, 2.0, (0.0, 0.0, -0.65), bevel=0.04)
+    if "right_arm" not in templates:
+        templates["right_arm"] = create_box_mesh("Template_right_arm", 0.95, 0.95, 2.0, (0.0, 0.0, -0.65), bevel=0.04)
+    if "left_leg" not in templates:
+        templates["left_leg"] = create_box_mesh("Template_left_leg", 0.96, 0.96, 2.0, (0.0, 0.0, -1.0), bevel=0.04)
+    if "right_leg" not in templates:
+        templates["right_leg"] = create_box_mesh("Template_right_leg", 0.96, 0.96, 2.0, (0.0, 0.0, -1.0), bevel=0.04)
+
+    return templates
+
+
+# ---------------------------------------------------------------------------
+# R6 CHARACTER BUILDER & POSE CONTROLLER
+# ---------------------------------------------------------------------------
+class R6Character:
+    def __init__(
+        self,
+        name,
+        templates,
+        face_materials,
+        skin_color,
+        shirt_color,
+        pants_color,
+        hair_style="spiky",
+        hair_color=(0.06, 0.06, 0.08, 1.0),
+        has_glasses=False,
+    ):
+        self.name = name
+        self.col = bpy.data.collections.new(f"Char_{name}")
+        bpy.context.scene.collection.children.link(self.col)
+
+        self.skin_mat = make_material(f"{name}_Skin", skin_color, roughness=0.4)
+        self.shirt_mat = make_material(f"{name}_Shirt", shirt_color, roughness=0.55)
+        self.pants_mat = make_material(f"{name}_Pants", pants_color, roughness=0.6)
+        self.hair_mat = make_material(f"{name}_Hair", hair_color, roughness=0.5)
+
+        self.root = self._empty(f"{name}_Root", (0.0, 0.0, 0.0))
+        self.pelvis = self._empty(f"{name}_Pelvis", (0.0, 0.0, 2.0), parent=self.root)
+
+        # Legs parented to Pelvis (pivot at hip z=2.0)
+        self.left_leg = self._part(f"{name}_LeftLeg", templates["left_leg"], (0.50, 0.0, 0.0), self.pelvis, self.pants_mat)
+        self.right_leg = self._part(f"{name}_RightLeg", templates["right_leg"], (-0.50, 0.0, 0.0), self.pelvis, self.pants_mat)
+
+        # Torso parented to Pelvis (center at z=3.0 -> local +1.0)
+        self.torso = self._part(f"{name}_Torso", templates["torso"], (0.0, 0.0, 1.0), self.pelvis, self.shirt_mat)
+
+        # Arms & Head parented to Torso
+        self.left_arm = self._part(f"{name}_LeftArm", templates["left_arm"], (1.52, 0.0, 0.65), self.torso, self.shirt_mat)
+        self.right_arm = self._part(f"{name}_RightArm", templates["right_arm"], (-1.52, 0.0, 0.65), self.torso, self.shirt_mat)
+        self.head = self._part(f"{name}_Head", templates["head"], (0.0, 0.0, 1.02), self.torso, self.skin_mat)
+
+        # Compute head front Y for decal placement
+        head_min_y = min(v.co.y for v in self.head.data.vertices)
+        head_mid_z = (min(v.co.z for v in self.head.data.vertices) + max(v.co.z for v in self.head.data.vertices)) * 0.5
+        self.face_y = head_min_y - 0.02
+
+        # Attach switchable face planes
+        self.face_planes = {}
+        plane_mesh = create_uv_plane_mesh(f"{name}_FacePlaneMesh", width=0.88, height=0.84)
+        for expr, fmat in face_materials.items():
+            fp = bpy.data.objects.new(f"{name}_Face_{expr}", plane_mesh)
+            self.col.objects.link(fp)
+            fp.parent = self.head
+            fp.location = (0.0, self.face_y, head_mid_z)
+            fp.data = plane_mesh.copy()
+            fp.data.materials.append(fmat)
+            fp.hide_render = expr != "neutral"
+            fp.hide_viewport = expr != "neutral"
+            self.face_planes[expr] = fp
+
+        # Stylized Roblox Hair
+        self._build_hair(hair_style)
+
+        # Optional Librarian Glasses
+        self.glasses = None
+        if has_glasses:
+            self._build_glasses(head_mid_z)
+
+        # Ensure XYZ Euler on all animatable nodes
+        for obj in [self.root, self.pelvis, self.torso, self.head, self.left_arm, self.right_arm, self.left_leg, self.right_leg]:
+            obj.rotation_mode = "XYZ"
+
+    def _empty(self, name, loc, parent=None):
+        obj = bpy.data.objects.new(name, None)
+        obj.empty_display_type = "PLAIN_AXES"
+        obj.empty_display_size = 0.25
+        self.col.objects.link(obj)
+        if parent:
+            obj.parent = parent
+        obj.location = loc
+        return obj
+
+    def _part(self, name, template_mesh, loc, parent, mat):
+        mesh = template_mesh.copy()
+        mesh.name = f"{name}_Mesh"
+        mesh.materials.clear()
+        mesh.materials.append(mat)
+        obj = bpy.data.objects.new(name, mesh)
+        self.col.objects.link(obj)
+        obj.parent = parent
+        obj.location = loc
+        return obj
+
+    def _build_hair(self, style):
+        if style == "spiky":
+            cap = create_box_mesh(f"{self.name}_HairTop", 1.24, 1.24, 0.34, (0.0, 0.05, 1.02), bevel=0.05)
+            back = create_box_mesh(f"{self.name}_HairBack", 1.22, 0.30, 0.72, (0.0, 0.50, 0.62), bevel=0.04)
+            spike1 = create_box_mesh(f"{self.name}_Spike1", 0.34, 0.42, 0.30, (-0.28, -0.35, 1.15), bevel=0.04)
+            spike2 = create_box_mesh(f"{self.name}_Spike2", 0.36, 0.44, 0.34, (0.22, -0.38, 1.18), bevel=0.04)
+            for idx, m in enumerate((cap, back, spike1, spike2)):
+                self._part(f"{self.name}_Hair_{idx}", m, (0, 0, 0), self.head, self.hair_mat)
+        elif style == "long":
+            cap = create_box_mesh(f"{self.name}_HairTop", 1.28, 1.28, 0.30, (0.0, 0.06, 1.02), bevel=0.06)
+            back = create_box_mesh(f"{self.name}_HairBack", 1.30, 0.32, 1.55, (0.0, 0.52, 0.28), bevel=0.05)
+            side_l = create_box_mesh(f"{self.name}_HairSideL", 0.24, 0.52, 1.35, (0.58, 0.12, 0.35), bevel=0.04)
+            side_r = create_box_mesh(f"{self.name}_HairSideR", 0.24, 0.52, 1.35, (-0.58, 0.12, 0.35), bevel=0.04)
+            for idx, m in enumerate((cap, back, side_l, side_r)):
+                self._part(f"{self.name}_Hair_{idx}", m, (0, 0, 0), self.head, self.hair_mat)
+        elif style == "bun":
+            cap = create_box_mesh(f"{self.name}_HairTop", 1.24, 1.22, 0.28, (0.0, 0.06, 1.02), bevel=0.06)
+            bun = create_box_mesh(f"{self.name}_HairBun", 0.62, 0.52, 0.56, (0.0, 0.72, 0.92), bevel=0.12)
+            for idx, m in enumerate((cap, bun)):
+                self._part(f"{self.name}_Hair_{idx}", m, (0, 0, 0), self.head, self.hair_mat)
+        elif style == "cap":
+            crown = create_box_mesh(f"{self.name}_CapCrown", 1.24, 1.24, 0.36, (0.0, 0.0, 1.02), bevel=0.08)
+            brim = create_box_mesh(f"{self.name}_CapBrim", 1.10, 0.52, 0.10, (0.0, 0.68, 0.88), bevel=0.02)
+            cap_mat = make_material(f"{self.name}_CapMat", (0.88, 0.22, 0.20, 1.0), roughness=0.5)
+            self._part(f"{self.name}_Cap0", crown, (0, 0, 0), self.head, cap_mat)
+            self._part(f"{self.name}_Cap1", brim, (0, 0, 0), self.head, cap_mat)
+
+    def _build_glasses(self, head_mid_z):
+        g_root = self._empty(f"{self.name}_Glasses", (0.0, self.face_y - 0.06, head_mid_z + 0.08), parent=self.head)
+        g_root.rotation_mode = "XYZ"
+        frame_mat = make_material(f"{self.name}_GlassesFrame", (0.06, 0.06, 0.08, 1.0), roughness=0.2, metallic=0.6)
+        lens_mat = make_material(f"{self.name}_GlassesLens", (0.75, 0.92, 1.0, 1.0), roughness=0.05, alpha=0.45)
+
+        l_rim = create_box_mesh(f"{self.name}_GL_Rim", 0.38, 0.06, 0.24, (0.24, 0.0, 0.0), bevel=0.02)
+        r_rim = create_box_mesh(f"{self.name}_GR_Rim", 0.38, 0.06, 0.24, (-0.24, 0.0, 0.0), bevel=0.02)
+        bridge = create_box_mesh(f"{self.name}_G_Bridge", 0.16, 0.05, 0.06, (0.0, 0.0, 0.04), bevel=0.01)
+        l_lens = create_box_mesh(f"{self.name}_GL_Lens", 0.30, 0.03, 0.18, (0.24, 0.01, 0.0), bevel=0.0)
+        r_lens = create_box_mesh(f"{self.name}_GR_Lens", 0.30, 0.03, 0.18, (-0.24, 0.01, 0.0), bevel=0.0)
+
+        for idx, m in enumerate((l_rim, r_rim, bridge)):
+            self._part(f"{self.name}_GFrame_{idx}", m, (0, 0, 0), g_root, frame_mat)
+        for idx, m in enumerate((l_lens, r_lens)):
+            self._part(f"{self.name}_GLens_{idx}", m, (0, 0, 0), g_root, lens_mat)
+
+        self.glasses = g_root
+        self.glasses_base_z = head_mid_z + 0.08
+
+    def set_expression(self, frame, expr):
+        if expr not in self.face_planes:
+            expr = "neutral"
+        for k, fp in self.face_planes.items():
+            hidden = k != expr
+            fp.hide_render = hidden
+            fp.hide_viewport = hidden
+            fp.keyframe_insert(data_path="hide_render", frame=frame)
+            fp.keyframe_insert(data_path="hide_viewport", frame=frame)
+
+    def key_pose(
+        self,
+        frame,
+        loc=None,
+        yaw_deg=None,
+        pelvis_loc=None,
+        pelvis_rot=(0, 0, 0),
+        torso_rot=(0, 0, 0),
+        head_rot=(0, 0, 0),
+        l_arm_rot=(0, 0, 0),
+        r_arm_rot=(0, 0, 0),
+        l_leg_rot=(0, 0, 0),
+        r_leg_rot=(0, 0, 0),
+    ):
+        if loc is not None:
+            self.root.location = loc
+            self.root.keyframe_insert(data_path="location", frame=frame)
+        if yaw_deg is not None:
+            self.root.rotation_euler = (0.0, 0.0, math.radians(yaw_deg))
+            self.root.keyframe_insert(data_path="rotation_euler", frame=frame)
+        if pelvis_loc is not None:
+            self.pelvis.location = pelvis_loc
+            self.pelvis.keyframe_insert(data_path="location", frame=frame)
+
+        mapping = [
+            (self.pelvis, pelvis_rot),
+            (self.torso, torso_rot),
+            (self.head, head_rot),
+            (self.left_arm, l_arm_rot),
+            (self.right_arm, r_arm_rot),
+            (self.left_leg, l_leg_rot),
+            (self.right_leg, r_leg_rot),
+        ]
+        for obj, degs in mapping:
+            obj.rotation_euler = tuple(math.radians(a) for a in degs)
+            obj.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+
+# ---------------------------------------------------------------------------
+# VIBRANT LIBRARY + OUTDOOR ROBLOX NEIGHBORHOOD / PARK WORLD
+# ---------------------------------------------------------------------------
+def build_world_and_props():
+    scene = bpy.context.scene
+    env_col = bpy.data.collections.new("Environment")
+    scene.collection.children.link(env_col)
+
+    def add_box(name, size, loc, mat, rot_deg=(0, 0, 0), parent=None, bevel=0.02):
+        mesh = create_box_mesh(f"{name}_Mesh", size[0], size[1], size[2], (0, 0, 0), bevel=bevel)
+        mesh.materials.append(mat)
+        obj = bpy.data.objects.new(name, mesh)
+        env_col.objects.link(obj)
+        if parent:
+            obj.parent = parent
+        obj.location = loc
+        obj.rotation_mode = "XYZ"
+        obj.rotation_euler = tuple(math.radians(a) for a in rot_deg)
+        return obj
+
+    # Bright Roblox Sky
+    world = bpy.data.worlds.new("RobloxSky")
+    scene.world = world
+    world.use_nodes = True
+    w_nt = world.node_tree
+    bg = w_nt.nodes.get("Background")
+    if bg:
+        bg.inputs["Color"].default_value = (0.36, 0.74, 1.0, 1.0)
+        bg.inputs["Strength"].default_value = 1.05
+
+    # Lighting: Crisp Sun + Bright Interior Fill
+    sun_data = bpy.data.lights.new("SunLight", type="SUN")
+    sun_data.energy = 3.2
+    sun_data.color = (1.0, 0.97, 0.90)
+    sun_obj = bpy.data.objects.new("SunLight", sun_data)
+    env_col.objects.link(sun_obj)
+    sun_obj.rotation_euler = (math.radians(48), math.radians(15), math.radians(-35))
+
+    area_data = bpy.data.lights.new("LibraryFill", type="AREA")
+    area_data.energy = 1400.0
+    area_data.size = 18.0
+    area_data.color = (1.0, 0.98, 0.94)
+    area_obj = bpy.data.objects.new("LibraryFill", area_data)
+    env_col.objects.link(area_obj)
+    area_obj.location = (0.0, 0.0, 11.0)
+
+    # Materials
+    m_wood_floor = make_material("WoodFloor", (0.68, 0.44, 0.24, 1.0), roughness=0.35)
+    m_wood_dark = make_material("WoodDark", (0.42, 0.24, 0.12, 1.0), roughness=0.45)
+    m_wall_cream = make_material("WallCream", (0.95, 0.92, 0.82, 1.0), roughness=0.7)
+    m_wall_mint = make_material("WallMint", (0.58, 0.84, 0.74, 1.0), roughness=0.65)
+    m_grass = make_material("Grass", (0.24, 0.74, 0.28, 1.0), roughness=0.8)
+    m_road = make_material("Road", (0.22, 0.24, 0.28, 1.0), roughness=0.75)
+    m_sidewalk = make_material("Sidewalk", (0.76, 0.76, 0.78, 1.0), roughness=0.7)
+    m_stripe = make_material("Stripe", (0.98, 0.86, 0.20, 1.0), roughness=0.5)
+    m_glass = make_material("Glass", (0.72, 0.92, 1.0, 1.0), roughness=0.05, alpha=0.25)
+    m_red = make_material("RedProp", (0.90, 0.18, 0.18, 1.0), roughness=0.4)
+    m_blue = make_material("BlueProp", (0.18, 0.48, 0.92, 1.0), roughness=0.4)
+    m_yellow = make_material("YellowProp", (0.96, 0.78, 0.16, 1.0), roughness=0.4)
+    m_green = make_material("GreenProp", (0.22, 0.75, 0.36, 1.0), roughness=0.4)
+    m_orange = make_material("OrangeProp", (0.96, 0.48, 0.14, 1.0), roughness=0.4)
+    m_white = make_material("WhiteProp", (0.96, 0.96, 0.98, 1.0), roughness=0.4)
+    m_trunk = make_material("TreeTrunk", (0.45, 0.28, 0.14, 1.0), roughness=0.8)
+    m_leaves = make_material("TreeLeaves", (0.18, 0.66, 0.24, 1.0), roughness=0.7)
+    m_house1 = make_material("HouseBlue", (0.34, 0.64, 0.96, 1.0), roughness=0.5)
+    m_house2 = make_material("HouseCoral", (0.96, 0.44, 0.42, 1.0), roughness=0.5)
+    m_roof = make_material("Roof", (0.72, 0.22, 0.20, 1.0), roughness=0.55)
+    m_rug = make_material("Rug", (0.24, 0.56, 0.76, 1.0), roughness=0.85)
+
+    # 1. Library Floor & Interior Walls
+    add_box("LibFloor", (24.0, 22.0, 0.4), (0.0, 0.0, -0.2), m_wood_floor, bevel=0.0)
+    add_box("BobRug", (5.5, 4.5, 0.06), (0.5, 0.5, 0.03), m_rug, bevel=0.02)
+
+    # Back wall (y = +10.5) with wide window & open front door to the park/neighborhood
+    add_box("BackWall_L", (7.5, 0.6, 10.0), (-8.25, 10.5, 5.0), m_wall_cream)
+    add_box("BackWall_R", (7.5, 0.6, 10.0), (8.25, 10.5, 5.0), m_wall_cream)
+    add_box("BackWall_Top", (9.0, 0.6, 3.2), (0.0, 10.5, 8.4), m_wall_cream)
+    add_box("DoorFrame_L", (0.35, 0.75, 6.8), (-4.4, 10.5, 3.4), m_wood_dark)
+    add_box("DoorFrame_R", (0.35, 0.75, 6.8), (4.4, 10.5, 3.4), m_wood_dark)
+    # Left & Right Library Walls with bright windows
+    add_box("LeftWall", (0.6, 22.0, 10.0), (-12.0, 0.0, 5.0), m_wall_mint)
+    add_box("RightWall_Low", (0.6, 22.0, 3.0), (12.0, 0.0, 1.5), m_wall_mint)
+    add_box("RightWall_Top", (0.6, 22.0, 2.2), (12.0, 0.0, 8.9), m_wall_mint)
+    add_box("RightWall_Glass", (0.12, 20.0, 4.8), (12.0, 0.0, 5.4), m_glass, bevel=0.0)
+    # Front wall behind camera (for reverse shots!)
+    add_box("FrontWall", (24.0, 0.6, 10.0), (0.0, -11.0, 5.0), m_wall_cream)
+
+    # Library Wall Sign ("LIBRARY" vibe blocks)
+    add_box("LibSignFrame", (6.0, 0.25, 1.6), (-7.8, 10.0, 7.2), m_wood_dark)
+    add_box("LibSignBoard", (5.4, 0.30, 1.15), (-7.8, 9.95, 7.2), m_white)
+    add_box("LibSignRedBar", (4.6, 0.34, 0.25), (-7.8, 9.92, 7.45), m_red)
+
+    # Background Static Bookshelves
+    bg_shelf_locs = [(-9.5, 7.5, 0.0, 0), (-9.5, -5.5, 0.0, 0), (9.5, -6.0, 0.0, 180)]
+    book_mats = [m_red, m_blue, m_yellow, m_green, m_orange]
+    for s_idx, (sx, sy, sz, syaw) in enumerate(bg_shelf_locs):
+        s_root = add_box(f"BgShelf_{s_idx}", (3.4, 1.1, 5.2), (sx, sy, 2.6), m_wood_dark, (0, 0, syaw))
+        for row_z in (-1.4, 0.0, 1.4):
+            for b in range(5):
+                bx = -1.2 + b * 0.58
+                add_box(f"BgBook_{s_idx}_{row_z}_{b}", (0.36, 0.72, 0.95), (bx, -0.1, row_z), book_mats[(b + s_idx) % 5], parent=s_root, bevel=0.01)
+
+    # Librarian's Desk & Overdue Stamp
+    add_box("LibDesk", (4.6, 2.0, 2.4), (-6.8, 3.2, 1.2), m_wood_dark)
+    add_box("LibDeskTop", (4.9, 2.3, 0.22), (-6.8, 3.2, 2.45), m_wood_floor)
+    add_box("OverdueStampBase", (0.65, 0.45, 0.22), (-5.8, 2.6, 2.68), m_red)
+    add_box("OverdueStampHandle", (0.28, 0.28, 0.45), (-5.8, 2.6, 2.96), m_wood_dark)
+    add_box("DeskBookStack1", (0.95, 0.72, 0.28), (-7.6, 2.7, 2.70), m_blue)
+    add_box("DeskBookStack2", (0.88, 0.68, 0.26), (-7.55, 2.72, 2.97), m_yellow)
+
+    # 2. Bright Vibrant Roblox Neighborhood / Park World Outside Door & Windows
+    add_box("ParkGrass", (140.0, 140.0, 0.4), (0.0, 40.0, -0.35), m_grass, bevel=0.0)
+    add_box("ParkSidewalk", (36.0, 5.0, 0.14), (0.0, 14.0, -0.05), m_sidewalk, bevel=0.0)
+    add_box("ParkRoad", (120.0, 10.0, 0.12), (0.0, 22.0, -0.08), m_road, bevel=0.0)
+    for sx in range(-45, 50, 10):
+        add_box(f"RoadStripe_{sx}", (4.5, 0.45, 0.14), (sx, 22.0, -0.06), m_stripe, bevel=0.0)
+
+    # Stylized Roblox Trees & Neighborhood Houses visible outside
+    tree_spots = [(-10.0, 32.0), (9.5, 31.0), (19.0, 16.0), (22.0, 2.0), (-19.0, 34.0), (26.0, 32.0)]
+    for idx, (tx, ty) in enumerate(tree_spots):
+        add_box(f"TreeTrunk_{idx}", (1.3, 1.3, 4.5), (tx, ty, 2.25), m_trunk)
+        add_box(f"TreeCanopyA_{idx}", (4.6, 4.6, 3.4), (tx, ty, 5.6), m_leaves, bevel=0.12)
+        add_box(f"TreeCanopyB_{idx}", (3.2, 3.2, 2.2), (tx, ty, 7.6), m_leaves, bevel=0.10)
+
+    house_spots = [(-18.0, 42.0, m_house1), (0.0, 44.0, m_house2), (18.0, 42.0, m_house1), (26.0, -6.0, m_house2)]
+    for idx, (hx, hy, hmat) in enumerate(house_spots):
+        add_box(f"HouseBody_{idx}", (10.0, 8.0, 7.0), (hx, hy, 3.5), hmat)
+        add_box(f"HouseRoof_{idx}", (11.2, 9.2, 2.4), (hx, hy, 8.2), m_roof, bevel=0.08)
+        add_box(f"HouseDoor_{idx}", (2.0, 0.4, 3.6), (hx, hy - 4.0, 1.8), m_wood_dark)
+        add_box(f"HouseWin_{idx}", (2.4, 0.4, 2.0), (hx + 2.8, hy - 4.0, 4.2), m_glass)
+
+    # 3. HERO ANIMATED BOOKSHELF (Pivot at bottom edge x=0.45, y=0.55 near Bob)
+    shelf_pivot = bpy.data.objects.new("HeroShelfPivot", None)
+    shelf_pivot.empty_display_type = "PLAIN_AXES"
+    env_col.objects.link(shelf_pivot)
+    shelf_pivot.location = (0.0, 0.5, 0.0)
+    shelf_pivot.rotation_mode = "XYZ"
+
+    # Tall chunky bookshelf centered above pivot
+    add_box("HeroShelf_Back", (3.8, 0.25, 5.4), (0.0, -0.55, 2.7), m_wood_dark, parent=shelf_pivot)
+    add_box("HeroShelf_Left", (0.28, 1.25, 5.4), (-1.85, 0.0, 2.7), m_wood_dark, parent=shelf_pivot)
+    add_box("HeroShelf_Right", (0.28, 1.25, 5.4), (1.85, 0.0, 2.7), m_wood_dark, parent=shelf_pivot)
+    for i, sz in enumerate((0.2, 1.55, 2.9, 4.2, 5.3)):
+        add_box(f"HeroShelf_Plank_{i}", (3.8, 1.25, 0.22), (0.0, 0.0, sz), m_wood_floor, parent=shelf_pivot)
+
+    # Static books on bottom shelves + Hero Animated Sliding Books on top shelves
+    for row_z in (0.75, 2.1):
+        for b in range(6):
+            add_box(
+                f"HeroStaticBook_{row_z}_{b}",
+                (0.40, 0.85, 0.96),
+                (-1.35 + b * 0.54, 0.05, row_z),
+                book_mats[(b + int(row_z)) % 5],
+                parent=shelf_pivot,
+                bevel=0.01,
+            )
+
+    flying_books = []
+    for b in range(8):
+        row_z = 3.45 if b < 4 else 4.75
+        bx = -1.2 + (b % 4) * 0.78
+        bk = add_box(
+            f"FlyingBook_{b}",
+            (0.44, 0.88, 0.96),
+            (bx, 0.25, row_z),
+            book_mats[b % 5],
+            bevel=0.02,
+        )
+        flying_books.append((bk, bx, row_z))
+
+    # 4. RECEIPT PROP FOR LIBRARIAN CHASE
+    receipt = add_box("ReceiptProp", (0.55, 0.05, 1.35), (-6.0, 3.0, -5.0), m_white, bevel=0.0)
+    add_box("ReceiptLine1", (0.38, 0.07, 0.10), (0.0, 0.0, 0.35), m_red, parent=receipt, bevel=0.0)
+    add_box("ReceiptLine2", (0.38, 0.07, 0.08), (0.0, 0.0, 0.05), m_road, parent=receipt, bevel=0.0)
+    add_box("ReceiptLine3", (0.38, 0.07, 0.08), (0.0, 0.0, -0.25), m_road, parent=receipt, bevel=0.0)
+
+    return shelf_pivot, flying_books, receipt
+
+
+# ---------------------------------------------------------------------------
+# CAMERA RIG & HARD-CUT / SHAKE / ZOOM HELPERS
+# ---------------------------------------------------------------------------
+def build_camera_rig():
+    scene = bpy.context.scene
+    cam_holder = bpy.data.objects.new("CamHolder", None)
+    cam_target = bpy.data.objects.new("CamTarget", None)
+    cam_data = bpy.data.cameras.new("MainCamera")
+    cam_data.lens = 34.0
+    cam_data.clip_start = 0.1
+    cam_data.clip_end = 250.0
+    cam_obj = bpy.data.objects.new("MainCamera", cam_data)
+
+    for o in (cam_holder, cam_target, cam_obj):
+        scene.collection.collection_children if False else None
+        scene.collection.objects.link(o)
+
+    cam_obj.parent = cam_holder
+    cam_holder.location = (0.0, -9.0, 3.5)
+    cam_target.location = (0.0, 0.0, 3.0)
+    cam_obj.rotation_mode = "XYZ"
+
+    track = cam_holder.constraints.new(type="TRACK_TO")
+    track.target = cam_target
+    track.track_axis = "TRACK_NEGATIVE_Z"
+    track.up_axis = "UP_Y"
+
+    scene.camera = cam_obj
+    return cam_holder, cam_target, cam_obj, cam_data
+
+
+def key_camera_shot(
+    cam_holder,
+    cam_target,
+    cam_obj,
+    cam_data,
+    start_f,
+    end_f,
+    pos_start,
+    pos_end,
+    tgt_start,
+    tgt_end,
+    lens_start=34.0,
+    lens_end=34.0,
+    dutch_deg=0.0,
+    shake_amp=0.0,
+    shake_frames=0,
+):
+    end_f = max(end_f, start_f + 1)
+
+    # Start frame
+    cam_holder.location = pos_start
+    cam_holder.keyframe_insert(data_path="location", frame=start_f)
+    cam_target.location = tgt_start
+    cam_target.keyframe_insert(data_path="location", frame=start_f)
+    cam_data.lens = lens_start
+    cam_data.keyframe_insert(data_path="lens", frame=start_f)
+    cam_obj.rotation_euler = (0.0, 0.0, math.radians(dutch_deg))
+    cam_obj.keyframe_insert(data_path="rotation_euler", frame=start_f)
+    cam_obj.location = (0.0, 0.0, 0.0)
+    cam_obj.keyframe_insert(data_path="location", frame=start_f)
+
+    # Impact micro-shake inside shot
+    if shake_amp > 0.0 and shake_frames > 1:
+        rng = random.Random(start_f * 31)
+        for sf in range(start_f + 1, min(end_f, start_f + shake_frames)):
+            decay = 1.0 - (sf - start_f) / shake_frames
+            dx = rng.uniform(-shake_amp, shake_amp) * decay
+            dz = rng.uniform(-shake_amp, shake_amp) * decay
+            roll = rng.uniform(-3.5, 3.5) * decay
+            cam_obj.location = (dx, 0.0, dz)
+            cam_obj.keyframe_insert(data_path="location", frame=sf)
+            cam_obj.rotation_euler = (0.0, 0.0, math.radians(dutch_deg + roll))
+            cam_obj.keyframe_insert(data_path="rotation_euler", frame=sf)
+        cam_obj.location = (0.0, 0.0, 0.0)
+        cam_obj.keyframe_insert(data_path="location", frame=min(end_f, start_f + shake_frames))
+
+    # End frame (1 frame before next cut so interpolation can be CONSTANT across cuts)
+    cam_holder.location = pos_end
+    cam_holder.keyframe_insert(data_path="location", frame=end_f)
+    cam_target.location = tgt_end
+    cam_target.keyframe_insert(data_path="location", frame=end_f)
+    cam_data.lens = lens_end
+    cam_data.keyframe_insert(data_path="lens", frame=end_f)
+    cam_obj.rotation_euler = (0.0, 0.0, math.radians(dutch_deg))
+    cam_obj.keyframe_insert(data_path="rotation_euler", frame=end_f)
+    cam_obj.location = (0.0, 0.0, 0.0)
+    cam_obj.keyframe_insert(data_path="location", frame=end_f)
+
+
+def enforce_constant_cut_keyframes(cut_end_frames, objects):
+    """Sets interpolation to CONSTANT on the final frame of each shot so cuts snap instantaneously."""
+    cut_set = set(cut_end_frames)
+    for obj in objects:
+        anim = getattr(obj, "animation_data", None)
+        if not anim or not anim.action:
+            continue
+        for fcurve in anim.action.fcurves:
+            for kp in fcurve.keyframe_points:
+                if int(round(kp.co.x)) in cut_set:
+                    kp.interpolation = "CONSTANT"
+
+
+# ---------------------------------------------------------------------------
+# MAIN STORY CHOREOGRAPHY & ANIMATION
+# ---------------------------------------------------------------------------
+def animate_story(total_frames, characters, shelf_pivot, flying_books, receipt, cam_rig):
+    narrator, madison, bob, librarian = characters
+    cam_holder, cam_target, cam_obj, cam_data = cam_rig
+
+    def f_at(frac):
+        return max(1, min(total_frames, int(round(frac * total_frames)) + 1))
+
+    f1 = f_at(BEAT_FRACTIONS["beat1_catch_start"])
+    f1b = f_at(BEAT_FRACTIONS["beat1_madison_scream"])
+    f2 = f_at(BEAT_FRACTIONS["beat2_bob_asleep"])
+    f3 = f_at(BEAT_FRACTIONS["beat3_yank_books"])
+    f4 = f_at(BEAT_FRACTIONS["beat4_narrator_smile"])
+    f5 = f_at(BEAT_FRACTIONS["beat5_madison_library"])
+    f6 = f_at(BEAT_FRACTIONS["beat6_shelfish_pun"])
+    f7 = f_at(BEAT_FRACTIONS["beat7_red_mine"])
+    f8 = f_at(BEAT_FRACTIONS["beat8_librarian"])
+    f9 = f_at(BEAT_FRACTIONS["beat9_pale_chase"])
+    f10 = f_at(BEAT_FRACTIONS["beat10_bob_wake"])
+    f11 = f_at(BEAT_FRACTIONS["beat11_shrug_end"])
+
+    # Export exact beat frame & timestamp table for post_process.py synchronization
+    beats_meta = {
+        "fps": FPS,
+        "total_frames": total_frames,
+        "duration": total_frames / FPS,
+        "beats": {k: (f_at(v) - 1) / FPS for k, v in BEAT_FRACTIONS.items()},
+    }
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    with open(BEATS_META_PATH, "w", encoding="utf-8") as fp:
+        json.dump(beats_meta, fp, indent=2)
+
+    # Helper to insert Madison's skin color keyframes
+    madison_bsdf = madison.skin_mat.node_tree.nodes["Principled BSDF"]
+    skin_normal = (0.98, 0.82, 0.70, 1.0)
+    skin_tomato = (1.00, 0.10, 0.08, 1.0)
+    skin_pale = (0.94, 0.96, 1.00, 1.0)
+
+    def key_madison_skin(frame, rgba):
+        madison_bsdf.inputs["Base Color"].default_value = rgba
+        madison_bsdf.inputs["Base Color"].keyframe_insert(data_path="default_value", frame=frame)
+
+    def key_shelf(frame, loc=(0.0, 0.5, 0.0), rot_deg=(0.0, 0.0, 0.0)):
+        shelf_pivot.location = loc
+        shelf_pivot.keyframe_insert(data_path="location", frame=frame)
+        shelf_pivot.rotation_euler = tuple(math.radians(a) for a in rot_deg)
+        shelf_pivot.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+    # Park flying books on shelf initially, then shoot them over Bob at Beat 3
+    for bk, bx, row_z in flying_books:
+        bk.location = (bx, 0.75, row_z)
+        bk.rotation_euler = (math.radians(-18), 0.0, 0.0)
+        bk.keyframe_insert(data_path="location", frame=f1)
+        bk.keyframe_insert(data_path="rotation_euler", frame=f1)
+        bk.keyframe_insert(data_path="location", frame=f3 - 1)
+        bk.keyframe_insert(data_path="rotation_euler", frame=f3 - 1)
+
+    # Hide receipt underground until librarian chase
+    receipt.location = (-5.8, 3.2, -5.0)
+    receipt.keyframe_insert(data_path="location", frame=f1)
+    receipt.keyframe_insert(data_path="location", frame=f9 - 1)
+
+    # -----------------------------------------------------------------------
+    # BEAT 1 (f1 -> f2): Narrator catches falling shelf + Madison storms in screaming
+    # -----------------------------------------------------------------------
+    key_madison_skin(f1, skin_normal)
+    key_shelf(f1, (0.0, 0.5, 0.0), (-34.0, 0.0, 0.0))
+    key_shelf(f1b, (0.0, 0.5, 0.0), (-36.0, 0.0, 0.0))
+
+    # Narrator bracing heroically under the tilted shelf
+    narrator.set_expression(f1, "shock")
+    narrator.key_pose(
+        f1, loc=(-0.9, -2.5, 0.0), yaw_deg=165,
+        pelvis_loc=(0, 0, 1.8), pelvis_rot=(10, 0, 0),
+        torso_rot=(22, 0, 0), head_rot=(-18, 0, 0),
+        l_arm_rot=(132, 0, -10), r_arm_rot=(132, 0, 10),
+        l_leg_rot=(-18, 0, 0), r_leg_rot=(22, 0, 0),
+    )
+
+    # Bob flat asleep under the tipping shelf
+    bob.set_expression(f1, "sleep")
+    bob.key_pose(
+        f1, loc=(0.2, -0.8, 0.55), yaw_deg=0,
+        pelvis_loc=(0, 0, 0.0), pelvis_rot=(90, 0, 0),
+        torso_rot=(0, 0, 0), head_rot=(-6, 10, 0),
+        l_arm_rot=(10, -25, 0), r_arm_rot=(10, 25, 0),
+    )
+
+    # Madison rushes in from right side & screams at f1b
+    madison.set_expression(f1, "angry")
+    madison.key_pose(
+        f1, loc=(4.8, -1.6, 0.0), yaw_deg=-75,
+        torso_rot=(12, 0, 0), l_arm_rot=(70, -15, 0), r_arm_rot=(45, 15, 0),
+        l_leg_rot=(25, 0, 0), r_leg_rot=(-25, 0, 0),
+    )
+    madison.set_expression(f1b, "scream")
+    madison.key_pose(
+        f1b, loc=(2.4, -1.4, 0.0), yaw_deg=-85,
+        torso_rot=(14, 0, 0), head_rot=(-10, 0, 0),
+        l_arm_rot=(128, -28, 0), r_arm_rot=(120, 28, 0),
+        l_leg_rot=(0, 0, 0), r_leg_rot=(0, 0, 0),
+    )
+
+    # Librarian calmly at desk in background
+    librarian.set_expression(f1, "neutral")
+    librarian.key_pose(f1, loc=(-6.8, 4.6, 0.0), yaw_deg=25)
+
+    # Shots 1A & 1B
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f1, f1b - 1,
+        pos_start=(-4.8, -7.2, 3.6), pos_end=(-3.8, -6.2, 3.3),
+        tgt_start=(0.2, -0.8, 2.8), tgt_end=(0.4, -1.0, 3.0),
+        lens_start=30, lens_end=34, dutch_deg=-3.0, shake_amp=0.14, shake_frames=8,
+    )
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f1b, f2 - 1,
+        pos_start=(-0.6, -4.6, 3.8), pos_end=(0.2, -3.5, 4.1),
+        tgt_start=(2.2, -1.4, 4.1), tgt_end=(2.3, -1.4, 4.2),
+        lens_start=38, lens_end=48, dutch_deg=4.0, shake_amp=0.16, shake_frames=10,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 2 (f2 -> f3): Low-angle reveal of Bob fast asleep right under tipping shelf
+    # -----------------------------------------------------------------------
+    bob.set_expression(f2, "sleep")
+    bob.key_pose(
+        f2, loc=(0.2, -0.8, 0.55), yaw_deg=0,
+        pelvis_loc=(0, 0, 0.0), pelvis_rot=(90, 0, 0),
+        head_rot=(-8, -12, 0), l_arm_rot=(15, -20, 0), r_arm_rot=(15, 20, 0),
+    )
+    # Subtle snoring head bob halfway
+    f2_mid = (f2 + f3) // 2
+    bob.key_pose(
+        f2_mid, loc=(0.2, -0.8, 0.55), yaw_deg=0,
+        pelvis_loc=(0, 0, 0.0), pelvis_rot=(90, 0, 0),
+        head_rot=(2, -12, 0), l_arm_rot=(15, -20, 0), r_arm_rot=(15, 20, 0),
+    )
+    narrator.set_expression(f2, "neutral")
+    key_shelf(f2, (0.0, 0.5, 0.0), (-42.0, 0.0, 0.0))
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f2, f3 - 1,
+        pos_start=(2.6, -4.4, 1.3), pos_end=(1.7, -3.5, 1.1),
+        tgt_start=(0.2, -1.6, 1.3), tgt_end=(0.2, -1.7, 1.2),
+        lens_start=34, lens_end=42, dutch_deg=-6.0,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 3 (f3 -> f4): Madison grabs other side & yanks; books fly 1 inch over Bob's nose
+    # -----------------------------------------------------------------------
+    madison.set_expression(f3, "angry")
+    madison.key_pose(
+        f3, loc=(1.8, -0.3, 0.0), yaw_deg=-90,
+        torso_rot=(-12, 0, 0), l_arm_rot=(95, 0, 0), r_arm_rot=(95, 0, 0),
+        l_leg_rot=(-15, 0, 0), r_leg_rot=(18, 0, 0),
+    )
+    f3_yank = f3 + max(4, (f4 - f3) // 3)
+    madison.key_pose(
+        f3_yank, loc=(2.6, -0.3, 0.0), yaw_deg=-90,
+        torso_rot=(-26, 0, 0), l_arm_rot=(105, -10, 0), r_arm_rot=(105, 10, 0),
+        l_leg_rot=(-25, 0, 0), r_leg_rot=(26, 0, 0),
+    )
+    key_shelf(f3, (0.0, 0.5, 0.0), (-40.0, 0.0, 0.0))
+    key_shelf(f3_yank, (0.0, 0.5, 0.0), (-18.0, 0.0, 0.0))
+
+    # Animate flying books skimming 1 inch above Bob's sleeping face and landing on floor
+    rng = random.Random(77)
+    for idx, (bk, bx, row_z) in enumerate(flying_books):
+        mid_f = f3 + 5 + (idx % 3)
+        land_f = min(f4 - 2, mid_f + 9)
+        bk.location = (bx + rng.uniform(-0.3, 0.3), -1.7, 1.55 + (idx % 2) * 0.25)
+        bk.rotation_euler = (math.radians(rng.uniform(-90, 90)), math.radians(rng.uniform(-60, 60)), math.radians(rng.uniform(-45, 45)))
+        bk.keyframe_insert(data_path="location", frame=mid_f)
+        bk.keyframe_insert(data_path="rotation_euler", frame=mid_f)
+
+        bk.location = (bx * 1.3 + rng.uniform(-0.8, 0.8), -3.2 - (idx % 3) * 0.55, 0.22)
+        bk.rotation_euler = (math.radians(90), math.radians(rng.uniform(-25, 25)), math.radians(rng.uniform(-140, 140)))
+        bk.keyframe_insert(data_path="location", frame=land_f)
+        bk.keyframe_insert(data_path="rotation_euler", frame=land_f)
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f3, f4 - 1,
+        pos_start=(-4.4, -5.2, 2.2), pos_end=(-3.2, -4.6, 2.0),
+        tgt_start=(0.3, -1.2, 1.9), tgt_end=(0.2, -1.8, 1.6),
+        lens_start=32, lens_end=36, dutch_deg=3.0, shake_amp=0.18, shake_frames=12,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 4 (f4 -> f5): Narrator smugly smiles ("You reserved a shelf where every shelf is free")
+    # -----------------------------------------------------------------------
+    narrator.set_expression(f4, "smile")
+    narrator.key_pose(
+        f4, loc=(-1.3, -2.6, 0.0), yaw_deg=-105,
+        pelvis_loc=(0, 0, 2.0), pelvis_rot=(0, 0, 0),
+        torso_rot=(0, 4, 0), head_rot=(-4, 8, -12),
+        l_arm_rot=(28, -18, 0), r_arm_rot=(58, 22, 0),
+        l_leg_rot=(0, 0, 0), r_leg_rot=(0, 0, 0),
+    )
+    key_shelf(f4, (0.0, 0.5, 0.0), (-8.0, 0.0, 0.0))
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f4, f5 - 1,
+        pos_start=(1.6, -4.8, 4.1), pos_end=(1.0, -4.0, 4.2),
+        tgt_start=(-1.3, -2.6, 4.2), tgt_end=(-1.3, -2.6, 4.3),
+        lens_start=38, lens_end=48, dutch_deg=-2.0,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 5 (f5 -> f6): Madison screams "BE QUIET! THIS IS A LIBRARY!"
+    # -----------------------------------------------------------------------
+    madison.set_expression(f5, "scream")
+    madison.key_pose(
+        f5, loc=(2.1, -1.4, 0.0), yaw_deg=-65,
+        torso_rot=(18, 0, 0), head_rot=(-14, 0, 0),
+        l_arm_rot=(155, -35, 0), r_arm_rot=(155, 35, 0),
+        l_leg_rot=(0, 0, 0), r_leg_rot=(0, 0, 0),
+    )
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f5, f6 - 1,
+        pos_start=(-0.8, -3.9, 3.8), pos_end=(0.0, -3.1, 4.2),
+        tgt_start=(2.1, -1.4, 4.2), tgt_end=(2.1, -1.4, 4.3),
+        lens_start=42, lens_end=54, dutch_deg=6.0, shake_amp=0.22, shake_frames=14,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 6 (f6 -> f7): Narrator nods deadpan ("You're just shelfish.")
+    # -----------------------------------------------------------------------
+    narrator.set_expression(f6, "neutral")
+    narrator.key_pose(
+        f6, loc=(-1.3, -2.6, 0.0), yaw_deg=-105,
+        pelvis_loc=(0, 0, 2.0), torso_rot=(0, 0, 0),
+        head_rot=(14, 0, -10), l_arm_rot=(12, -8, 0), r_arm_rot=(12, 8, 0),
+    )
+    narrator.key_pose(
+        f6 + max(3, (f7 - f6) // 2), loc=(-1.3, -2.6, 0.0), yaw_deg=-105,
+        pelvis_loc=(0, 0, 2.0), torso_rot=(0, 0, 0),
+        head_rot=(-4, 0, -10), l_arm_rot=(12, -8, 0), r_arm_rot=(12, 8, 0),
+    )
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f6, f7 - 1,
+        pos_start=(1.2, -4.4, 4.1), pos_end=(0.7, -3.7, 4.2),
+        tgt_start=(-1.3, -2.6, 4.3), tgt_end=(-1.3, -2.6, 4.35),
+        lens_start=40, lens_end=50, dutch_deg=0.0,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 7 (f7 -> f8): Madison's face turns bright tomato-red; hugs shelf & yells "MINE!"
+    # -----------------------------------------------------------------------
+    key_madison_skin(f7 - 1, skin_normal)
+    key_madison_skin(f7 + 4, skin_tomato)
+    madison.set_expression(f7, "angry")
+    madison.set_expression(f7 + max(5, (f8 - f7) // 2), "scream")
+    madison.key_pose(
+        f7, loc=(1.9, 0.2, 0.0), yaw_deg=-90,
+        torso_rot=(8, 0, 0), head_rot=(-8, 0, 12),
+        l_arm_rot=(88, 22, 0), r_arm_rot=(88, -22, 0),
+    )
+    key_shelf(f7, (0.0, 0.5, 0.0), (0.0, 0.0, 0.0))
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f7, f8 - 1,
+        pos_start=(-1.2, -3.6, 3.8), pos_end=(-0.4, -2.6, 4.2),
+        tgt_start=(1.9, 0.2, 4.1), tgt_end=(1.9, 0.2, 4.25),
+        lens_start=38, lens_end=52, dutch_deg=-5.0, shake_amp=0.18, shake_frames=12,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 8 (f8 -> f9): Librarian slowly lowers glasses: "You owe it 214 books."
+    # -----------------------------------------------------------------------
+    librarian.set_expression(f8, "neutral")
+    librarian.key_pose(
+        f8, loc=(-6.5, 4.2, 0.0), yaw_deg=15,
+        torso_rot=(0, 0, 0), head_rot=(6, 0, 0),
+        l_arm_rot=(20, -8, 0), r_arm_rot=(88, 28, 0),
+    )
+    if librarian.glasses is not None:
+        librarian.glasses.location.z = librarian.glasses_base_z
+        librarian.glasses.keyframe_insert(data_path="location", frame=f8)
+        librarian.glasses.location.z = librarian.glasses_base_z - 0.19
+        librarian.glasses.keyframe_insert(data_path="location", frame=f8 + max(6, (f9 - f8) // 2))
+        librarian.glasses.keyframe_insert(data_path="location", frame=f9 - 1)
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f8, f9 - 1,
+        pos_start=(-5.2, -0.6, 4.3), pos_end=(-5.8, 1.0, 4.35),
+        tgt_start=(-6.5, 4.2, 4.3), tgt_end=(-6.5, 4.2, 4.35),
+        lens_start=36, lens_end=56, dutch_deg=0.0,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 9 (f9 -> f10): Madison turns pale, bolts out door; Librarian chases with receipt
+    # -----------------------------------------------------------------------
+    key_madison_skin(f9, skin_pale)
+    madison.set_expression(f9, "shock")
+    madison.key_pose(
+        f9, loc=(1.5, 2.2, 0.0), yaw_deg=180,
+        torso_rot=(22, 0, 0), head_rot=(-12, 0, 0),
+        l_arm_rot=(135, -25, 0), r_arm_rot=(135, 25, 0),
+        l_leg_rot=(45, 0, 0), r_leg_rot=(-45, 0, 0),
+    )
+
+    # Sprinting run cycle out through the open doorway into the neighborhood/park!
+    run_steps = 4
+    for s in range(1, run_steps + 1):
+        sf = min(f10 - 1, f9 + int((f10 - f9) * (s / run_steps)))
+        t = s / run_steps
+        leg_a = 55 if s % 2 == 1 else -55
+        madison.key_pose(
+            sf, loc=(1.0 - t * 1.2, 2.2 + t * 18.0, 0.0), yaw_deg=180,
+            torso_rot=(24, 0, 0),
+            l_arm_rot=(120 + leg_a * 0.4, -22, 0), r_arm_rot=(120 - leg_a * 0.4, 22, 0),
+            l_leg_rot=(leg_a, 0, 0), r_leg_rot=(-leg_a, 0, 0),
+        )
+
+    librarian.set_expression(f9, "angry")
+    for s in range(0, run_steps + 1):
+        sf = min(f10 - 1, f9 + int((f10 - f9) * (s / run_steps)))
+        t = s / run_steps
+        leg_a = -50 if s % 2 == 1 else 50
+        lx = -4.2 + t * 4.5
+        ly = 4.2 + t * 13.5
+        librarian.key_pose(
+            sf, loc=(lx, ly, 0.0), yaw_deg=195,
+            torso_rot=(18, 0, 0),
+            l_arm_rot=(40, -15, 0), r_arm_rot=(115, 10, 0),
+            l_leg_rot=(leg_a, 0, 0), r_leg_rot=(-leg_a, 0, 0),
+        )
+        # Receipt held in Librarian's raised right hand
+        receipt.location = (lx + 1.4, ly + 1.2, 3.85)
+        receipt.rotation_euler = (math.radians(15), math.radians(10), math.radians(25))
+        receipt.keyframe_insert(data_path="location", frame=sf)
+        receipt.keyframe_insert(data_path="rotation_euler", frame=sf)
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f9, f10 - 1,
+        pos_start=(2.2, -3.0, 4.2), pos_end=(0.5, 5.5, 4.0),
+        tgt_start=(0.2, 7.0, 3.2), tgt_end=(0.0, 17.0, 3.2),
+        lens_start=28, lens_end=30, dutch_deg=2.0, shake_amp=0.10, shake_frames=8,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 10 (f10 -> f11): Bob wakes up ("What did I miss?")
+    # -----------------------------------------------------------------------
+    bob.set_expression(f10, "shock")
+    bob.key_pose(
+        f10, loc=(0.2, -0.8, 0.0), yaw_deg=0,
+        pelvis_loc=(0, 0, 1.25), pelvis_rot=(18, 0, 0),
+        torso_rot=(10, 0, 0), head_rot=(-10, 15, 0),
+        l_arm_rot=(65, -25, 0), r_arm_rot=(65, 25, 0),
+        l_leg_rot=(-75, 0, 0), r_leg_rot=(-75, 0, 0),
+    )
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f10, f11 - 1,
+        pos_start=(2.4, -4.4, 2.7), pos_end=(1.8, -3.7, 2.8),
+        tgt_start=(0.2, -0.8, 2.4), tgt_end=(0.2, -0.8, 2.5),
+        lens_start=38, lens_end=44, dutch_deg=-3.0,
+    )
+
+    # -----------------------------------------------------------------------
+    # BEAT 11 (f11 -> total_frames): Narrator sets shelf straight & shrugs
+    # -----------------------------------------------------------------------
+    key_shelf(f11, (0.0, 0.5, 0.0), (0.0, 0.0, 0.0))
+    narrator.set_expression(f11, "smile")
+    narrator.key_pose(
+        f11, loc=(-2.2, -2.0, 0.0), yaw_deg=-25,
+        pelvis_loc=(0, 0, 2.0), pelvis_rot=(0, 0, 0),
+        torso_rot=(0, 0, 0), head_rot=(4, 14, 0),
+        l_arm_rot=(35, -48, 0), r_arm_rot=(35, 48, 0),
+        l_leg_rot=(0, 0, 0), r_leg_rot=(0, 0, 0),
+    )
+
+    key_camera_shot(
+        cam_holder, cam_target, cam_obj, cam_data,
+        f11, total_frames,
+        pos_start=(0.2, -7.2, 3.6), pos_end=(0.0, -6.4, 3.7),
+        tgt_start=(-0.9, -0.8, 3.2), tgt_end=(-1.0, -0.8, 3.3),
+        lens_start=34, lens_end=38, dutch_deg=0.0,
+    )
+
+    # Snap interpolation to CONSTANT on cut end frames so camera & actors never glide between shots
+    cut_ends = [f1b - 1, f2 - 1, f3 - 1, f4 - 1, f5 - 1, f6 - 1, f7 - 1, f8 - 1, f9 - 1, f10 - 1, f11 - 1]
+    all_anim_objs = [cam_holder, cam_target, cam_obj, cam_data, shelf_pivot, receipt]
+    for ch in characters:
+        all_anim_objs.extend([ch.root, ch.pelvis, ch.torso, ch.head, ch.left_arm, ch.right_arm, ch.left_leg, ch.right_leg])
+        all_anim_objs.extend(ch.face_planes.values())
+    enforce_constant_cut_keyframes(cut_ends, all_anim_objs)
+
+
+# ---------------------------------------------------------------------------
+# ENTRYPOINT
+# ---------------------------------------------------------------------------
 def main():
     scene = reset_scene()
-    map_objs = safe("map import", import_map, default=[]) or []
-    meshes = [o for o in map_objs if o.type == "MESH"]
 
-    H, S, f = 5.0, Vector((0, 0, 0)), Vector((0, -1, 0))
-    if meshes:
-        E, ctr = map_extent(meshes)
-        H = 5.0 * E / 1500.0      # assume Brookhaven is ~1500 studs wide -> 1 stud = E/1500
-        log("map extent", round(E, 2), "-> character height H =", round(H, 3))
-        stage = safe("stage search", find_stage, scene, meshes, H, E, ctr)
-        if stage:
-            S, f = stage
-        R = 35 * H                # everything farther than this from the stage is removed
-        safe("map culling", cull_map, meshes, S, R)
-        safe("far ground", add_far_ground, S, R, H)
-    else:
-        build_park()
+    vo_path = find_voiceover_path()
+    duration_sec = get_mp3_duration_seconds(vo_path, default=38.0)
+    total_frames = max(int(math.ceil(duration_sec * FPS)), 48)
+    print(f"[INFO] Voiceover: {vo_path} | Duration: {duration_sec:.2f}s | Frames: {total_frames} @ {FPS}fps")
 
-    setup_sky(scene)
-    setup_sun(scene, f)
+    configure_render(scene, total_frames)
 
-    rgt = (-f).cross(UP).normalized()
-    face_g = safe("giant face", pick_face, [r"smug|evil|angry|mad|determin|confident|smirk|cool|grin|tough"], 1)
-    face_n = safe("normal face", pick_face, [r"confus|shock|surpris|scare|worr|nervous|sweat|derp|huh|question"], 2)
+    face_paths = discover_face_textures()
+    face_materials = {expr: make_face_material(f"FaceMat_{expr}", path) for expr, path in face_paths.items()}
 
-    base = safe("rig", load_real_rig)
-    spare = safe("rig duplicate", duplicate_group, base) if base else None   # copy BEFORE any setup
+    templates = extract_r6_limb_template_meshes()
 
-    def make_char(tag, objs, mult, lateral, turn, colors, face, hair):
-        args = (S, f, rgt, H, mult, lateral, turn, colors, face, hair)
-        if objs:
-            try:
-                return setup_char(tag, objs, *args)
-            except Exception:
-                log("FAILED: setup of real rig for", tag, "- using blocky fallback")
-                traceback.print_exc()
-                drop(objs)
-        return setup_char(tag, build_procedural_character(tag), *args)
+    narrator = R6Character(
+        name="Narrator",
+        templates=templates,
+        face_materials=face_materials,
+        skin_color=(0.95, 0.76, 0.60, 1.0),
+        shirt_color=(0.08, 0.08, 0.10, 1.0),
+        pants_color=(0.10, 0.11, 0.15, 1.0),
+        hair_style="spiky",
+        hair_color=(0.05, 0.05, 0.07, 1.0),
+    )
+    madison = R6Character(
+        name="Madison",
+        templates=templates,
+        face_materials=face_materials,
+        skin_color=(0.98, 0.82, 0.70, 1.0),
+        shirt_color=(0.95, 0.22, 0.56, 1.0),
+        pants_color=(0.12, 0.12, 0.14, 1.0),
+        hair_style="long",
+        hair_color=(0.10, 0.06, 0.04, 1.0),
+    )
+    bob = R6Character(
+        name="Bob",
+        templates=templates,
+        face_materials=face_materials,
+        skin_color=(0.98, 0.84, 0.24, 1.0),
+        shirt_color=(0.16, 0.46, 0.92, 1.0),
+        pants_color=(0.18, 0.52, 0.28, 1.0),
+        hair_style="cap",
+        hair_color=(0.88, 0.22, 0.20, 1.0),
+    )
+    librarian = R6Character(
+        name="Librarian",
+        templates=templates,
+        face_materials=face_materials,
+        skin_color=(0.94, 0.78, 0.66, 1.0),
+        shirt_color=(0.18, 0.54, 0.50, 1.0),
+        pants_color=(0.24, 0.22, 0.26, 1.0),
+        hair_style="bun",
+        hair_color=(0.78, 0.78, 0.82, 1.0),
+        has_glasses=True,
+    )
 
-    giant = make_char("Giant", base, GIANT, 1.05, -22, ("#FF3D81", "#1B2A49", "#FFD02B"), face_g, 0)
-    normal = make_char("Normal", spare, 1.0, -0.95, 20, ("#2D9CFF", "#2E3A59", "#FFD02B"), face_n, 1)
+    shelf_pivot, flying_books, receipt = build_world_and_props()
+    cam_rig = build_camera_rig()
 
-    normal_pos = safe("character animation", animate_characters, giant, normal, S, f, rgt, H) \
-        or (lambda fr: normal.base_loc + UP * H)
-    safe("impact ring", make_impact_ring, scene, giant, f, H)
-    safe("camera animation", animate_camera, scene, S, f, rgt, H, normal_pos)
-    if scene.camera is None:  # static emergency camera so a video is still produced
-        cd = bpy.data.cameras.new("Cam")
-        cd.sensor_fit, cd.sensor_height, cd.lens = "VERTICAL", 36.0, 35
-        cam = bpy.data.objects.new("Cam", cd)
-        scene.collection.objects.link(cam)
-        cam.location = S + f * 7 * H + UP * 2 * H
-        cam.rotation_mode = "QUATERNION"
-        cam.rotation_quaternion = (S + UP * 1.5 * H - cam.location).normalized().to_track_quat("-Z", "Y")
-        scene.camera = cam
-    setup_render(scene)
-    scene.frame_set(1)
-    log("ASSET REPORT: giant bones", sorted(giant.pb), "| normal bones", sorted(normal.pb),
-        "| map meshes", len(meshes))
-    log(f"Rendering {FRAMES} frames -> {OUT_PATH} with {scene.render.engine}")
+    animate_story(
+        total_frames=total_frames,
+        characters=(narrator, madison, bob, librarian),
+        shelf_pivot=shelf_pivot,
+        flying_books=flying_books,
+        receipt=receipt,
+        cam_rig=cam_rig,
+    )
+
+    print(f"[INFO] Starting headless EEVEE render -> {RAW_VIDEO_PATH}")
     bpy.ops.render.render(animation=True)
-    log("Done:", OUT_PATH)
+    print(f"[SUCCESS] Rendered raw video: {RAW_VIDEO_PATH}")
 
 
-main()
+if __name__ == "__main__":
+    main()
