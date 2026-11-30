@@ -6,7 +6,7 @@ Env:  RENDER_ENGINE=WORKBENCH   fallback if EEVEE cannot start
 
 Pipeline (every stage is wrapped so a video is ALWAYS produced; failures are
 logged with "[studio] FAILED: ..." and replaced by procedural fallbacks):
-  1. GFXRhino lightroom .blend  -> World, lights, colour management
+  1. Bright blue gradient sky + one balanced sun (AgX, exposure 0)
   2. Brookhaven GLB             -> background map; stage found with ray casts
   3. R6 rigs (Starter Rigs)     -> giant + normal character (blocky fallback)
   4. Face PNG decals, hair, shirt/pants colours
@@ -20,7 +20,9 @@ import re
 import traceback
 import types
 
+import bmesh
 import bpy
+import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -219,82 +221,41 @@ def reset_scene():
     return scene
 
 
-def append_gfx_lighting(scene):
-    """Append World + lights + colour management from the GFXRhino lightroom."""
-    files = find_files((".blend",), include=r"lightroom|gfx")
-    if not files:
-        log("no gfxrhino lightroom .blend found - using fallback lighting")
-        return []
-    path = files[0]
-    with bpy.data.libraries.load(path, link=False) as (src, dst):
-        dst.scenes = list(src.scenes)
-        dst.worlds = list(src.worlds)
-    fix_image_paths(path)
-    scenes = [s for s in dst.scenes if s]
-    if not scenes:
-        return []
-    src_scene = max(scenes, key=lambda s: sum(1 for o in s.objects if o.type == "LIGHT"))
-    for attr in ("view_transform", "look", "exposure", "gamma"):
-        try:
-            setattr(scene.view_settings, attr, getattr(src_scene.view_settings, attr))
-        except Exception as e:
-            log("colour management", attr, "not copied:", e)
-    if src_scene.world:
-        scene.world = src_scene.world
-    elif dst.worlds and dst.worlds[0]:
-        scene.world = dst.worlds[0]
-    keep = [o for o in src_scene.objects
-            if o.type == "LIGHT" or (o.type == "EMPTY" and not o.instance_collection)]
-    for o in keep:
-        for c in list(o.users_collection):
-            c.objects.unlink(o)
-        scene.collection.objects.link(o)
-    for s in scenes:
-        bpy.data.scenes.remove(s)
-    log("lightroom:", os.path.basename(path), "->", sum(1 for o in keep if o.type == "LIGHT"), "lights")
-    return keep
+def setup_sky(scene):
+    """Bright Roblox daytime sky: horizon #BFE0FF -> zenith #6EB5FF."""
+    world = bpy.data.worlds.new("RobloxSky")
+    world.use_nodes = True
+    nt = world.node_tree
+    nt.nodes.clear()
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    mr = nt.nodes.new("ShaderNodeMapRange")
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    bg = nt.nodes.new("ShaderNodeBackground")
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    mr.inputs["From Min"].default_value = -0.05
+    mr.inputs["From Max"].default_value = 0.7
+    ramp.color_ramp.elements[0].color = hex_color("#BFE0FF")
+    ramp.color_ramp.elements[1].color = hex_color("#6EB5FF")
+    bg.inputs["Strength"].default_value = 1.0
+    nt.links.new(tc.outputs["Generated"], sep.inputs["Vector"])
+    nt.links.new(sep.outputs["Z"], mr.inputs["Value"])
+    nt.links.new(mr.outputs["Result"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bg.inputs["Color"])
+    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+    scene.world = world
 
 
-def place_lighting(scene, lights, S, f, ref_height):
-    rig = bpy.data.objects.new("LightRig", None)
-    scene.collection.objects.link(rig)
-    rig.location = S
-    rig.rotation_euler.z = math.atan2(f.y, f.x) + math.pi / 2  # lightroom subject faces -Y
-    bpy.context.view_layer.update()
-    ds = sorted(o.matrix_world.translation.length for o in lights
-                if o.type == "LIGHT" and o.data.type != "SUN")
-    D = ds[len(ds) // 2] if ds else 0.0
-    s = (2.6 * ref_height) / D if D > 1e-3 else max(ref_height / 5.0, 0.01)
-    rig.scale = (s, s, s)
-    done = set()
-    lset = set(lights)
-    for o in lights:
-        if o.parent not in lset:
-            o.parent = rig
-            o.matrix_parent_inverse = Matrix.Identity(4)
-        if o.type == "LIGHT" and o.data.type != "SUN" and o.data.name not in done:
-            o.data.energy *= s * s  # keep brightness when scaling distances
-            done.add(o.data.name)
-    log("lighting scale", round(s, 3))
-
-
-def fallback_lighting(scene, S, f):
-    sun_data = bpy.data.lights.new("Sun", type="SUN")
-    sun_data.energy = 4.0
-    sun_data.angle = math.radians(4)
-    sun = bpy.data.objects.new("Sun", sun_data)
-    sun.rotation_euler = (math.radians(50), math.radians(10), math.atan2(f.y, f.x) + math.radians(120))
+def setup_sun(scene, f):
+    """One balanced sun (strength 3.0) shining over the camera's shoulder."""
+    data = bpy.data.lights.new("Sun", type="SUN")
+    data.energy = 3.0
+    data.angle = deg(3)
+    data.use_shadow = True
+    sun = bpy.data.objects.new("Sun", data)
+    yaw = math.atan2(-f.y, -f.x) - math.pi / 2 + deg(30)
+    sun.rotation_euler = (deg(55), 0, yaw)
     scene.collection.objects.link(sun)
-
-
-def ensure_world(scene):
-    if scene.world is None:
-        world = bpy.data.worlds.new("Sky")
-        world.use_nodes = True
-        bg = world.node_tree.nodes["Background"]
-        bg.inputs["Color"].default_value = hex_color("#5BB8FF")
-        bg.inputs["Strength"].default_value = 1.2
-        scene.world = world
 
 
 # ------------------------------------------------------------ environment
@@ -377,6 +338,49 @@ def find_stage(scene, meshes, H, E, ctr):
     loc = min(hits, key=lambda h: (h[0].x - ctr[0]) ** 2 + (h[0].y - ctr[1]) ** 2)[0]
     log("no ideal stage - using map centre")
     return loc.copy(), Vector((0, -1, 0))
+
+
+def cull_map(meshes, S, R):
+    """Hide objects beyond radius R and slice big map meshes down to a disc of radius R."""
+    hidden = trimmed = 0
+    for o in meshes:
+        bb = wbbox([o])
+        if not bb:
+            continue
+        dx = max(bb[0].x - S.x, 0.0, S.x - bb[1].x)
+        dy = max(bb[0].y - S.y, 0.0, S.y - bb[1].y)
+        if math.hypot(dx, dy) > R:
+            o.hide_render = o.hide_viewport = True
+            hidden += 1
+            continue
+        me = o.data
+        n = len(me.polygons)
+        if me.users > 1 or n < 200:
+            continue
+        cen = np.empty(n * 3, dtype=np.float32)
+        me.polygons.foreach_get("center", cen)
+        cen = cen.reshape(n, 3)
+        m = np.array(o.matrix_world)
+        wx = cen[:, 0] * m[0, 0] + cen[:, 1] * m[0, 1] + cen[:, 2] * m[0, 2] + m[0, 3]
+        wy = cen[:, 0] * m[1, 0] + cen[:, 1] * m[1, 1] + cen[:, 2] * m[1, 2] + m[1, 3]
+        far = np.hypot(wx - S.x, wy - S.y) > R
+        if not far.any():
+            continue
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.delete(bm, geom=[bm.faces[i] for i in np.nonzero(far)[0]], context="FACES")
+        bm.to_mesh(me)
+        bm.free()
+        me.update()
+        trimmed += 1
+    log(f"culling radius {R:.1f}: hidden {hidden} objects, trimmed {trimmed} big meshes")
+
+
+def add_far_ground(S, R, H):
+    """Flat green plane just under the map so the trimmed edge never shows."""
+    size = R * 8
+    box("FarGround", (size, size, 0.2 * H), (S.x, S.y, S.z - 0.1 * H - 0.03 * H), "#5FB760", 0.9)
 
 
 def build_park():
@@ -506,6 +510,33 @@ def load_real_rig():
     return None
 
 
+def duplicate_group(objs):
+    """Deep-copy a whole rig (armature + every child mesh) and remap parents/modifiers."""
+    scene = bpy.context.scene
+    mapping = {}
+    for o in objs:
+        c = o.copy()
+        if o.data is not None and o.type in ("MESH", "ARMATURE", "CURVE"):
+            c.data = o.data.copy()
+        scene.collection.objects.link(c)
+        mapping[o] = c
+    for o, c in mapping.items():
+        c.parent = mapping.get(o.parent)
+        if c.parent:
+            c.parent_type = o.parent_type
+            c.parent_bone = o.parent_bone
+            c.matrix_parent_inverse = o.matrix_parent_inverse.copy()
+        for m in c.modifiers:
+            if m.type == "ARMATURE" and m.object in mapping:
+                m.object = mapping[m.object]
+        for con in c.constraints:
+            if getattr(con, "target", None) in mapping:
+                con.target = mapping[con.target]
+    bpy.context.view_layer.update()
+    log("duplicated rig:", len(mapping), "objects")
+    return list(mapping.values())
+
+
 def build_procedural_character(tag):
     """Blocky R6 fallback: armature + rigid box parts (left side is +X, faces -Y)."""
     scene = bpy.context.scene
@@ -577,7 +608,7 @@ def add_face(char, png):
         uv.data[i].uv = p
     plane = bpy.data.objects.new(char.tag + "_Face", mesh)
     scene.collection.objects.link(plane)
-    plane.location = c + char.f * (front + 0.004 * size)
+    plane.location = c + char.f * (front + 0.02 * size)
     plane.rotation_euler.z = math.atan2(char.f.y, char.f.x) + math.pi / 2
     mat = bpy.data.materials.new(char.tag + "_FaceMat")
     mat.use_nodes = True
@@ -585,9 +616,12 @@ def add_face(char, png):
     bsdf = nt.nodes["Principled BSDF"]
     tex = nt.nodes.new("ShaderNodeTexImage")
     tex.image = bpy.data.images.load(png)
+    tex.extension = "CLIP"
     nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Emission Color"])   # self-lit => crisp, never washed out
     nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
-    bsdf.inputs["Roughness"].default_value = 0.8
+    bsdf.inputs["Emission Strength"].default_value = 1.0
+    bsdf.inputs["Roughness"].default_value = 0.9
     if hasattr(mat, "blend_method"):
         mat.blend_method = "BLEND"
     mat.use_backface_culling = False
@@ -619,44 +653,65 @@ def add_face_fallback(char):
         char.objs.append(o)
 
 
+HAIR_RE = re.compile(r"hair|hat|cap|beanie|crown|helmet|wig|bun|pony|afro|spike|fringe|bangs", re.I)
+
+
 def add_hair(char, idx):
     scene = bpy.context.scene
     head = part_mesh(char.objs, "head")
+    if not head:
+        log(char.tag, "no head mesh - skipping hair")
+        return
     files = find_files((".fbx", ".obj", ".glb", ".gltf", ".blend"), include=r"avatar",
                        exclude=r"rig|pose|face|r6|r15")
     files = [p for p in files if os.path.getsize(p) < 30_000_000]
-    hairs = [p for p in files if re.search(r"hair|hat|cap|beanie|crown|helmet", os.path.basename(p).lower())] or files
-    if not head or not hairs:
-        log(char.tag, "no hair/accessory added")
-        return
-    path = hairs[idx % len(hairs)]
-    objs = [o for o in import_objects(path) if o.type not in ("CAMERA", "LIGHT", "ARMATURE")]
-    meshes = [o for o in objs if o.type == "MESH"]
-    if not meshes:
-        drop(objs)
-        return
-    ab, hb = wbbox(meshes), wbbox([head])
-    aw = max(ab[1].x - ab[0].x, ab[1].y - ab[0].y, 1e-4)
-    hw = max(hb[1].x - hb[0].x, hb[1].y - hb[0].y)
-    s = hw * 1.15 / aw
-    grp = bpy.data.objects.new(char.tag + "_Accessory", None)
-    scene.collection.objects.link(grp)
-    grp.location = Vector(((ab[0].x + ab[1].x) / 2, (ab[0].y + ab[1].y) / 2, ab[0].z))
-    bpy.context.view_layer.update()
-    inv = grp.matrix_world.inverted()
-    oset = set(objs)
-    for o in objs:
-        if o.parent not in oset:
+    named = [p for p in files if HAIR_RE.search(os.path.basename(p))]
+    if named:
+        k = idx % len(named)
+        named = named[k:] + named[:k]
+    order = named + [p for p in files if p not in named]
+    for path in order[:10]:
+        objs = [o for o in safe("import accessory", import_objects, path, default=[])
+                if o.type not in ("CAMERA", "LIGHT", "ARMATURE")]
+        meshes = [o for o in objs if o.type == "MESH"]
+        pick = [o for o in meshes if HAIR_RE.search(o.name)]
+        if pick:
+            pick = [pick[idx % len(pick)]]
+        elif HAIR_RE.search(os.path.basename(path)):
+            pick = meshes
+        if not pick:
+            drop(objs)
+            continue
+        for o in pick:           # detach from any parent without moving
+            w = o.matrix_world.copy()
+            o.parent = None
+            o.matrix_world = w
+        drop([o for o in objs if o not in pick])
+        objs = list(pick)
+        bpy.context.view_layer.update()
+        ab, hb = wbbox(objs), wbbox([head])
+        aw = max(ab[1].x - ab[0].x, ab[1].y - ab[0].y, 1e-4)
+        hw = max(hb[1].x - hb[0].x, hb[1].y - hb[0].y)
+        s = hw * 1.15 / aw
+        grp = bpy.data.objects.new(char.tag + "_Hair", None)
+        scene.collection.objects.link(grp)
+        grp.location = Vector(((ab[0].x + ab[1].x) / 2, (ab[0].y + ab[1].y) / 2, ab[0].z))
+        bpy.context.view_layer.update()
+        inv = grp.matrix_world.inverted()
+        for o in objs:
             o.parent = grp
             o.matrix_parent_inverse = inv
-    grp.scale = (s, s, s)
-    grp.rotation_euler.z = math.atan2(char.f.y, char.f.x) + math.pi / 2
-    grp.location = Vector(((hb[0].x + hb[1].x) / 2, (hb[0].y + hb[1].y) / 2, hb[1].z - 0.3 * (hb[1].z - hb[0].z)))
-    bpy.context.view_layer.update()
-    grp.parent = head
-    grp.matrix_parent_inverse = head.matrix_world.inverted()
-    char.objs += objs + [grp]
-    log(char.tag, "accessory:", os.path.basename(path))
+        grp.scale = (s, s, s)
+        grp.rotation_euler.z = math.atan2(char.f.y, char.f.x) + math.pi / 2
+        grp.location = Vector(((hb[0].x + hb[1].x) / 2, (hb[0].y + hb[1].y) / 2,
+                               hb[1].z - 0.3 * (hb[1].z - hb[0].z)))
+        bpy.context.view_layer.update()
+        grp.parent = head
+        grp.matrix_parent_inverse = head.matrix_world.inverted()
+        char.objs += objs + [grp]
+        log(char.tag, "hair:", os.path.basename(path), [o.name for o in objs])
+        return
+    log(char.tag, "no hair mesh found in AvatarPack")
 
 
 def recolor(char, shirt, pants, skin):
@@ -712,13 +767,16 @@ def setup_char(tag, objs, S, f, rgt, H, height_mult, lateral, turn, colors, face
     char = types.SimpleNamespace(
         tag=tag, root=root, rig=rig, objs=objs, k=k, base_loc=root.location.copy(), base_yaw=yaw,
         f0=f0, l0=UP.cross(f0), f=f_t, l=UP.cross(f_t), pb={}, pivot_a={}, H=H)
-    log(tag, "height", round(height, 3), "scale", round(k, 4), "bones", sorted(bones))
+    log(tag, "height", round(height, 3), "scale", round(k, 4), "bones", sorted(bones),
+        "meshes", sorted(o.name for o in objs if o.type == "MESH"))
     if rig:
         rig.data.pose_position = "POSE"
         char.W3 = rig.matrix_world.to_3x3().normalized()
         char.Winv = char.W3.inverted()
         mw_inv = rig.matrix_world.inverted()
         for key in ("armL", "armR", "head"):
+            if key == "head" and not part_mesh(objs, "head"):
+                continue
             if key in bones:
                 char.pb[key] = bones[key]
                 char.pivot_a[key] = mw_inv @ pivot_for(char, bones[key], key)
@@ -847,7 +905,7 @@ def animate_characters(giant, normal, S, f, rgt, H):
         r_fwd = 0.0
         if 80 <= fr < IMPACT:
             r_lat += 3 * math.sin(2 * math.pi * 12 * t)
-        h_yaw = curve(fr, [(1, 0), (20, 24), (96, 24)])
+        h_yaw = curve(fr, [(1, 0), (20, 16), (96, 16)])
         h_roll = 12 * math.sin(2 * math.pi * 0.9 * t)
         h_pitch = 0.0
         if not pre:
@@ -932,7 +990,7 @@ def make_impact_ring(scene, giant, f, H):
     bpy.ops.mesh.primitive_torus_add(major_radius=1.0, minor_radius=0.04, major_segments=48, minor_segments=8)
     ring = bpy.context.active_object
     ring.name = "ImpactRing"
-    ring.data.materials.append(material("#FFFFFF", 0.5, emission=6.0))
+    ring.data.materials.append(material("#FFFFFF", 0.5, emission=1.5))
     ring.location = giant.base_loc + f * 0.9 * H + UP * 0.05 * H
     for fr in range(1, FRAMES + 1):
         u = (fr - IMPACT) / 14.0
@@ -942,7 +1000,7 @@ def make_impact_ring(scene, giant, f, H):
 
 
 # ------------------------------------------------------------ render
-def setup_render(scene, have_cm):
+def setup_render(scene):
     if os.environ.get("RENDER_ENGINE", "EEVEE").upper() == "WORKBENCH":
         scene.render.engine = "BLENDER_WORKBENCH"
         scene.display.shading.light = "STUDIO"
@@ -957,23 +1015,25 @@ def setup_render(scene, have_cm):
             except TypeError:
                 continue
         ee = scene.eevee
-        samples = 6 if PREVIEW else 16
-        for attr, val in (("taa_render_samples", samples), ("use_shadows", True), ("use_raytracing", True),
-                          ("use_gtao", True), ("gtao_distance", 1.0), ("use_bloom", True),
-                          ("shadow_ray_count", 1), ("shadow_step_count", 6)):
+        for attr, val in (("taa_render_samples", 4 if PREVIEW else 8), ("use_shadows", True),
+                          ("use_raytracing", False), ("shadow_ray_count", 1), ("shadow_step_count", 3),
+                          ("use_gtao", False), ("use_bloom", False)):
             if hasattr(ee, attr):
                 try:
                     setattr(ee, attr, val)
                 except Exception:
                     pass
-        try:
-            ee.ray_tracing_method = "SCREEN"
-            ee.ray_tracing_options.resolution_scale = "4"
-        except Exception:
-            pass
-        safe("bloom/glare", add_glare, scene)
-    if not have_cm:
-        scene.view_settings.view_transform = "Standard"
+    vs = scene.view_settings
+    vs.view_transform = "AgX"
+    try:
+        vs.look = "AgX - Punchy"      # vibrant Roblox colours
+    except Exception:
+        pass
+    vs.exposure = 0.0
+    vs.gamma = 1.0
+    scene.render.use_persistent_data = True   # keep textures/BVH between frames
+    scene.render.use_compositing = False      # no bloom / post nodes
+    scene.render.use_sequencer = False
     scene.render.film_transparent = False
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     scene.render.filepath = OUT_PATH
@@ -986,27 +1046,9 @@ def setup_render(scene, have_cm):
     ff.audio_codec = "NONE"
 
 
-def add_glare(scene):
-    scene.use_nodes = True
-    nt = scene.node_tree
-    nt.nodes.clear()
-    rl = nt.nodes.new("CompositorNodeRLayers")
-    gl = nt.nodes.new("CompositorNodeGlare")
-    gl.glare_type = "FOG_GLOW"
-    gl.quality = "MEDIUM"
-    gl.threshold = 1.0
-    gl.size = 7
-    gl.mix = -0.6
-    co = nt.nodes.new("CompositorNodeComposite")
-    nt.links.new(rl.outputs["Image"], gl.inputs["Image"])
-    nt.links.new(gl.outputs["Image"], co.inputs["Image"])
-
-
 # ------------------------------------------------------------ main
 def main():
     scene = reset_scene()
-    lights = safe("gfx lighting", append_gfx_lighting, scene, default=[]) or []
-    have_cm = bool(lights)
     map_objs = safe("map import", import_map, default=[]) or []
     meshes = [o for o in map_objs if o.type == "MESH"]
 
@@ -1018,26 +1060,24 @@ def main():
         stage = safe("stage search", find_stage, scene, meshes, H, E, ctr)
         if stage:
             S, f = stage
-        for o in meshes:   # cull far-away geometry to keep render time down
-            bb = wbbox([o])
-            if bb and (bb[1] - bb[0]).length < 40 * H and ((bb[0] + bb[1]) / 2 - S).length > 80 * H:
-                o.hide_render = o.hide_viewport = True
+        R = 35 * H                # everything farther than this from the stage is removed
+        safe("map culling", cull_map, meshes, S, R)
+        safe("far ground", add_far_ground, S, R, H)
     else:
         build_park()
 
-    if lights:
-        safe("place lighting", place_lighting, scene, lights, S, f, GIANT * H)
-    if not any(o.type == "LIGHT" for o in scene.objects):
-        fallback_lighting(scene, S, f)
-    ensure_world(scene)
+    setup_sky(scene)
+    setup_sun(scene, f)
 
     rgt = (-f).cross(UP).normalized()
     face_g = safe("giant face", pick_face, [r"smug|evil|angry|mad|determin|confident|smirk|cool|grin|tough"], 1)
     face_n = safe("normal face", pick_face, [r"confus|shock|surpris|scare|worr|nervous|sweat|derp|huh|question"], 2)
 
-    def make_char(tag, mult, lateral, turn, colors, face, hair):
+    base = safe("rig", load_real_rig)
+    spare = safe("rig duplicate", duplicate_group, base) if base else None   # copy BEFORE any setup
+
+    def make_char(tag, objs, mult, lateral, turn, colors, face, hair):
         args = (S, f, rgt, H, mult, lateral, turn, colors, face, hair)
-        objs = safe(tag + " rig", load_real_rig)
         if objs:
             try:
                 return setup_char(tag, objs, *args)
@@ -1047,8 +1087,8 @@ def main():
                 drop(objs)
         return setup_char(tag, build_procedural_character(tag), *args)
 
-    giant = make_char("Giant", GIANT, 1.05, -22, ("#FF3D81", "#1B2A49", "#FFD02B"), face_g, 0)
-    normal = make_char("Normal", 1.0, -0.95, 20, ("#2D9CFF", "#2E3A59", "#FFD02B"), face_n, 1)
+    giant = make_char("Giant", base, GIANT, 1.05, -22, ("#FF3D81", "#1B2A49", "#FFD02B"), face_g, 0)
+    normal = make_char("Normal", spare, 1.0, -0.95, 20, ("#2D9CFF", "#2E3A59", "#FFD02B"), face_n, 1)
 
     normal_pos = safe("character animation", animate_characters, giant, normal, S, f, rgt, H) \
         or (lambda fr: normal.base_loc + UP * H)
@@ -1063,10 +1103,10 @@ def main():
         cam.rotation_mode = "QUATERNION"
         cam.rotation_quaternion = (S + UP * 1.5 * H - cam.location).normalized().to_track_quat("-Z", "Y")
         scene.camera = cam
-    setup_render(scene, have_cm)
+    setup_render(scene)
     scene.frame_set(1)
     log("ASSET REPORT: giant bones", sorted(giant.pb), "| normal bones", sorted(normal.pb),
-        "| lightroom lights", len(lights), "| map meshes", len(meshes))
+        "| map meshes", len(meshes))
     log(f"Rendering {FRAMES} frames -> {OUT_PATH} with {scene.render.engine}")
     bpy.ops.render.render(animation=True)
     log("Done:", OUT_PATH)

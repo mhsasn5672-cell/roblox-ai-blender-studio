@@ -16,7 +16,7 @@ permissions:
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 90   # a healthy run should finish far sooner; this stops a runaway render
     env:
       PREVIEW: ${{ inputs.preview && '1' || '0' }}
     steps:
@@ -80,9 +80,12 @@ jobs:
           set -o pipefail
           mkdir -p output
           rm -f output/roblox_short.mp4
+          START=$(date +%s)
           { xvfb-run -a blender --background --python scripts/render_roblox_scene.py 2>&1 | tee render.log; } \
             || { echo "EEVEE render failed - retrying with Workbench"; \
                  RENDER_ENGINE=WORKBENCH xvfb-run -a blender --background --python scripts/render_roblox_scene.py 2>&1 | tee -a render.log; }
+          ELAPSED=$(( $(date +%s) - START ))
+          echo "Render finished in $((ELAPSED / 60))m $((ELAPSED % 60))s" | tee -a "$GITHUB_STEP_SUMMARY"
           ls -lh output/
 
       - name: Upload render log
