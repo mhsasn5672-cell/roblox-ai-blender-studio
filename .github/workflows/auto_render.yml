@@ -24,13 +24,21 @@ jobs:
         uses: actions/checkout@v4
 
       # Runtime libraries are needed on every run (they are not part of the cache).
+      # fontconfig + fonts-dejavu-core are required so ffmpeg's ASS subtitle filter can find a font.
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg xvfb curl xz-utils unzip \
+            fontconfig fonts-dejavu-core \
             libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 \
             libxkbcommon0 libsm6 libice6 libfontconfig1 libx11-6 libxext6 \
             libgl1-mesa-dri
+          sudo fc-cache -f
+          echo "=== ffmpeg version / libass ==="
+          ffmpeg -hide_banner -version | head -1
+          ffmpeg -hide_banner -filters 2>/dev/null | grep -E ' ass ' || echo "WARNING: ffmpeg 'ass' filter not found"
+          echo "=== fonts ==="
+          fc-list : family | sort -u | head -10
 
       # Each zip gets its own folder so identically named files in different packs never collide.
       - name: Extract asset packs into assets/
@@ -79,7 +87,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p output
-          rm -f output/roblox_short.mp4
+          rm -f output/roblox_short.mp4 output/raw_video.mp4 output/beats.json
           START=$(date +%s)
           { xvfb-run -a blender --background --python scripts/render_roblox_scene.py 2>&1 | tee render.log; } \
             || { echo "EEVEE render failed - retrying with Workbench"; \
@@ -88,12 +96,26 @@ jobs:
           echo "Render finished in $((ELAPSED / 60))m $((ELAPSED % 60))s" | tee -a "$GITHUB_STEP_SUMMARY"
           ls -lh output/
 
-      - name: Upload render log
+      # Mixes voiceover.mp3 + procedural SFX/BGM and burns ASS captions -> output/roblox_short.mp4
+      - name: Post-process (voiceover + SFX + captions)
+        run: |
+          set -o pipefail
+          test -s output/raw_video.mp4 || { echo "ERROR: output/raw_video.mp4 missing or empty - render did not produce a video"; exit 1; }
+          START=$(date +%s)
+          python3 scripts/post_process.py 2>&1 | tee post_process.log
+          ELAPSED=$(( $(date +%s) - START ))
+          echo "Post-process finished in $((ELAPSED / 60))m $((ELAPSED % 60))s" | tee -a "$GITHUB_STEP_SUMMARY"
+          test -s output/roblox_short.mp4 || { echo "ERROR: output/roblox_short.mp4 was not created"; exit 1; }
+          ls -lh output/
+
+      - name: Upload render logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: render-log
-          path: render.log
+          path: |
+            render.log
+            post_process.log
           if-no-files-found: ignore
 
       - name: Upload video artifact
