@@ -1,0 +1,150 @@
+name: Mindfact library short (Blender, sharded 60fps)
+
+on:
+  push:
+    branches: [mindfact]
+    paths: ['scripts/mindfact/**', 'shorts/library/**', 'assets/**', '.github/workflows/mindfact_library.yml']
+
+permissions:
+  contents: write
+
+env:
+  RW: '1080'
+  RH: '1920'
+  SAMPLES: '8'
+
+jobs:
+  bench:
+    if: contains(github.event.head_commit.message, '[bench]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/mindfact/ci_deps.sh
+      - uses: actions/cache@v4
+        id: cache-blender
+        with:
+          path: /opt/blender
+          key: blender-4.2-linux-x64-v1
+      - if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: bash scripts/install_blender.sh
+      - run: |
+          if [ -x /opt/blender/blender ]; then sudo ln -sf /opt/blender/blender /usr/local/bin/blender; fi
+          blender --background --version | head -1
+      - run: python3 scripts/mindfact/prep_assets.py shorts/library/story_data.json assets_gen
+      - name: Benchmark (real shots, final resolution)
+        run: |
+          mkdir -p output/bench
+          for S in 4 8; do
+            LIBGL_ALWAYS_SOFTWARE=1 GEN=$PWD/assets_gen OUT=$PWD/output/bench/s$S ENGINE=EEVEE SAMPLES=$S FRAMES=1,160,562,1200,2050 \
+              xvfb-run -a blender --background --python scripts/mindfact/story.py > output/bench/stdout_s$S.txt 2>&1 || echo "FAILED samples $S" >> output/bench/failed.txt
+            grep -E "^still|Error|Traceback" output/bench/stdout_s$S.txt | tee -a output/bench/times.txt
+          done
+          mkdir -p /tmp/pub; python3 scripts/mindfact/thumbs.py output/bench /tmp/pub
+      - name: Publish bench to render-logs
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/pub; cp output/bench/times.txt output/bench/failed.txt /tmp/pub/ 2>/dev/null || true
+          tail -c 6000 output/bench/stdout_s8.txt > /tmp/pub/tail_s8.txt 2>/dev/null || true
+          bash scripts/mindfact/publish_logs.sh /tmp/pub bench
+
+  plan:
+    if: contains(github.event.head_commit.message, '[render]')
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+      per: ${{ steps.p.outputs.per }}
+      total: ${{ steps.p.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: python3 scripts/mindfact/plan.py 20 >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/mindfact/ci_deps.sh
+      - uses: actions/cache@v4
+        id: cache-blender
+        with:
+          path: /opt/blender
+          key: blender-4.2-linux-x64-v1
+      - if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: bash scripts/install_blender.sh
+      - run: |
+          if [ -x /opt/blender/blender ]; then sudo ln -sf /opt/blender/blender /usr/local/bin/blender; fi
+          blender --background --version | head -1
+      - run: python3 scripts/mindfact/prep_assets.py shorts/library/story_data.json assets_gen
+      - name: Render frames
+        run: |
+          PER=${{ needs.plan.outputs.per }}; TOTAL=${{ needs.plan.outputs.total }}; S=${{ matrix.shard }}
+          FS=$(( S*PER + 1 )); FE=$(( (S+1)*PER )); if [ $FE -gt $TOTAL ]; then FE=$TOTAL; fi
+          echo "shard $S frames $FS-$FE"; echo "FS=$FS" >> $GITHUB_ENV
+          mkdir -p output/frames
+          LIBGL_ALWAYS_SOFTWARE=1 GEN=$PWD/assets_gen OUT=$PWD/output/frames ENGINE=EEVEE FRAME_START=$FS FRAME_END=$FE \
+            xvfb-run -a blender --background --python scripts/mindfact/story.py
+      - name: Encode chunk
+        run: |
+          mkdir -p chunks; N=$(printf "%02d" ${{ matrix.shard }})
+          ffmpeg -y -framerate 60 -start_number $FS -i output/frames/f_%04d.png -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p -g 60 chunks/chunk_$N.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.shard }}
+          path: chunks/*.mp4
+          retention-days: 3
+
+  assemble:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq ffmpeg python3-pil python3-numpy
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          merge-multiple: true
+          path: chunks
+      - name: Concat chunks
+        run: |
+          python3 scripts/mindfact/concat_list.py chunks list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy video_raw.mp4
+      - name: Captions, audio, final encode
+        run: |
+          mkdir -p fonts out
+          curl -sL https://github.com/google/fonts/raw/main/ofl/lilitaone/LilitaOne-Regular.ttf -o fonts/LilitaOne-Regular.ttf
+          python3 scripts/mindfact/make_ass.py shorts/library/story_data.json captions.ass
+          VOICE=""; if [ -f assets/voiceover.mp3 ]; then VOICE=assets/voiceover.mp3; else echo "WARNING: assets/voiceover.mp3 missing - silent voice"; fi
+          BED=""; if [ -f assets/bed.mp3 ]; then BED=assets/bed.mp3; fi
+          python3 scripts/mindfact/audio_mix.py shorts/library/story_data.json audio_final.wav "$VOICE" "$BED"
+          ffmpeg -y -i video_raw.mp4 -i audio_final.wav -vf "subtitles=captions.ass:fontsdir=fonts" -c:v libx264 -preset slow -b:v 11M -maxrate 12M -bufsize 24M -pix_fmt yuv420p -r 60 -c:a aac -b:a 192k -shortest -movflags +faststart out/library_short.mp4
+      - name: Self-check frames (0.5s and every 3s) + loudness
+        run: |
+          mkdir -p qa; ffmpeg -y -i out/library_short.mp4 -vf "select='eq(n,30)+not(mod(n,180))',scale=270:480" -vsync vfr qa/qa_%03d.png
+          python3 scripts/mindfact/qa_sheet.py qa qa/sheet.jpg
+          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,bit_rate -show_entries format=duration,bit_rate -of default=nw=1 out/library_short.mp4 > qa/probe.txt
+          ffmpeg -hide_banner -i out/library_short.mp4 -af ebur128=peak=true -vn -f null - 2>&1 | grep -E "I:|Peak:" | tail -2 >> qa/probe.txt; cat qa/probe.txt
+      - name: Publish QA to render-logs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/mindfact/publish_logs.sh qa qa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: library_short
+          path: out/library_short.mp4
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete library-short -y --cleanup-tag || true
+          gh release create library-short out/library_short.mp4 --title "Library short (Mindfact)" --notes "Rendered with Blender 4.2 on GitHub Actions. 1080x1920, 60fps." --target ${{ github.sha }}
