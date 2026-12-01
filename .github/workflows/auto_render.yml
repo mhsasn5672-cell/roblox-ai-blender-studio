@@ -16,7 +16,7 @@ permissions:
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 90   # a healthy run should finish far sooner; this stops a runaway render
+    timeout-minutes: 350   # a healthy run should finish far sooner; this stops a runaway render
     env:
       PREVIEW: ${{ inputs.preview && '1' || '0' }}
     steps:
