@@ -150,18 +150,21 @@ def configure_render(scene, total_frames):
 
     eevee = scene.eevee
     if hasattr(eevee, "taa_render_samples"):
-        eevee.taa_render_samples = 16
+        eevee.taa_render_samples = 4
     if hasattr(eevee, "use_taa_reprojection"):
         eevee.use_taa_reprojection = False
     if hasattr(eevee, "use_raytracing"):
         eevee.use_raytracing = False
     if hasattr(eevee, "use_shadows"):
-        eevee.use_shadows = True
+        eevee.use_shadows = False
+    if hasattr(eevee, "use_volumetric_shadows"):
+        eevee.use_volumetric_shadows = False
 
     scene.render.resolution_x = RES_X
     scene.render.resolution_y = RES_Y
-    scene.render.resolution_percentage = 100
+    scene.render.resolution_percentage = 85
     scene.render.use_persistent_data = True
+    
 
     # Bright vibrant Roblox color management
     scene.view_settings.view_transform = "Standard"
